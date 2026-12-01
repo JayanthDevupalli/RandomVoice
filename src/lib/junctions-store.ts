@@ -290,7 +290,7 @@ function rowToParticipant(
     role: row.role as JunctionParticipant["role"],
     userRole,
     isMuted: row.is_muted,
-    isMutedByMod: row.is_muted_by_mod,
+    isMutedByMod: Boolean(row.is_muted_by_mod),
     isSpeaking: row.is_speaking,
     joinedAt: row.joined_at,
     connectionQuality: row.connection_quality as JunctionParticipant["connectionQuality"],
@@ -909,7 +909,7 @@ export async function addParticipantToJunction(
   const finalBgColor = participant.cardBgColor || existing?.cardBgColor || "#465B73";
 
   // Upsert participant atomically to avoid duplicate key conflicts or race conditions
-  const shouldKeepModMute = Boolean(existing?.isMutedByMod || participant.isMutedByMod);
+  const shouldKeepModMute = existing ? Boolean(existing.isMutedByMod) : Boolean(participant.isMutedByMod);
   const encodedColor = encodeParticipantColor(
     participant.color || existing?.color,
     finalBgColor !== "#465B73" ? finalBgColor : existing?.cardBgColor
@@ -1262,17 +1262,23 @@ export async function moderateParticipant(
   }
 
   if (action === "mute") {
-    await supabase
+    const { error: muteErr } = await supabase
       .from("junction_participants")
       .update({ is_muted: true, is_muted_by_mod: true, is_speaking: false })
       .eq("id", target.id);
+    if (muteErr) {
+      return { success: false, error: `Failed to force mute participant: ${muteErr.message}` };
+    }
     await muteLiveKitParticipant(junctionId, target.identity, true);
   } else if (action === "unmute") {
     // Only remove mod mute restriction. Do NOT auto-unmute user's microphone.
-    await supabase
+    const { error: unmuteErr } = await supabase
       .from("junction_participants")
       .update({ is_muted_by_mod: false })
       .eq("id", target.id);
+    if (unmuteErr) {
+      return { success: false, error: `Failed to remove force mute: ${unmuteErr.message}` };
+    }
   } else if (action === "kick") {
     await supabase
       .from("junction_participants")
@@ -1321,6 +1327,7 @@ export async function moderateParticipant(
       .eq("id", target.id);
   }
 
+  invalidateJunctionsCache();
   const updated = await fetchJunctionWithParticipants(junctionId);
   return { success: true, junction: updated };
 }
@@ -1373,6 +1380,7 @@ export async function updateParticipantProfile(
       .eq("id", existing.id);
   }
 
+  invalidateJunctionsCache();
   const updated = await fetchJunctionWithParticipants(junctionId);
   return { success: true, junction: updated };
 }

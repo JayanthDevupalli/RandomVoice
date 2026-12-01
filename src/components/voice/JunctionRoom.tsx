@@ -304,7 +304,7 @@ function LiveKitDataSync({
         role: meta.role || "speaker",
         userRole: meta.userRole || "user",
         isMuted: !rp.isMicrophoneEnabled,
-        isMutedByMod: Boolean(meta.isMutedByMod),
+        isMutedByMod: meta.isMutedByMod !== undefined ? Boolean(meta.isMutedByMod) : undefined,
         isSpeaking: rp.isSpeaking,
         connectionQuality: rp.connectionQuality === "poor" ? "poor" : "excellent",
         joinedAt: typeof meta.joinedAt === "number" && meta.joinedAt > 0 ? meta.joinedAt : 0,
@@ -3500,11 +3500,17 @@ export function JunctionRoom({
 
         // Sync local state if participant is mod-muted or has specific role in DB or session
         const myParticipant = joinData.junction.participants?.find((p: any) => isLocalParticipant(p));
-        if (myParticipant?.isMutedByMod || storedModMuted) {
+        const resolvedModMuted = myParticipant ? Boolean(myParticipant.isMutedByMod) : storedModMuted;
+        if (resolvedModMuted) {
           setIsMutedByMod(true);
           setIsMuted(true);
           if (typeof window !== "undefined") {
             sessionStorage.setItem(`junction_mod_muted_${junctionId}`, "true");
+          }
+        } else {
+          setIsMutedByMod(false);
+          if (typeof window !== "undefined") {
+            sessionStorage.removeItem(`junction_mod_muted_${junctionId}`);
           }
         }
         if (myParticipant?.role && typeof window !== "undefined") {
@@ -4803,6 +4809,7 @@ export function JunctionRoom({
     // 4. Deduplicate and merge by canonical identity with authoritative server joinedAt
     const map = new Map<string, JunctionParticipant>();
     const authoritativeKeys = new Set<string>();
+    const authoritativeDataKeys = new Set<string>();
     for (const entry of list) {
       const p = entry.data;
       if (isDeparted(p)) continue;
@@ -4834,6 +4841,9 @@ export function JunctionRoom({
 
       const key = matchedKey || rawKey;
       const existing = map.get(key);
+      if (entry.isAuthoritative) {
+        authoritativeDataKeys.add(key);
+      }
 
       // Authoritative DB/broadcast joinedAt always supersedes provisional LiveKit/local fallback timestamps
       const parsedTime = typeof p.joinedAt === "number" && p.joinedAt > 0 ? p.joinedAt : Number(p.joinedAt);
@@ -4896,6 +4906,14 @@ export function JunctionRoom({
             joinedAt: stableJoinedAt,
           });
         } else {
+          // Authoritative DB/moderation state must not be overwritten by provisional LiveKit peer metadata
+          const keepExistingModState = authoritativeDataKeys.has(key) && !entry.isAuthoritative;
+          const resolvedMutedByMod = keepExistingModState
+            ? existing.isMutedByMod
+            : (p.isMutedByMod ?? existing.isMutedByMod);
+          const resolvedMuted =
+            Boolean(resolvedMutedByMod) ||
+            (p.isMuted !== undefined ? p.isMuted : existing.isMuted);
           map.set(key, {
             ...existing,
             ...p,
@@ -4905,8 +4923,8 @@ export function JunctionRoom({
             name: existing.name || p.name,
             displayName: existing.displayName || p.displayName,
             role: existing.role && existing.role !== "speaker" ? existing.role : (p.role || existing.role),
-            isMuted: p.isMuted !== undefined ? p.isMuted : existing.isMuted,
-            isMutedByMod: p.isMutedByMod ?? existing.isMutedByMod,
+            isMuted: resolvedMuted,
+            isMutedByMod: resolvedMutedByMod,
             isSpeaking: activeSpeakers.some(s => s.toLowerCase() === key || s.toLowerCase() === (p.identity || "").toLowerCase()) || p.isSpeaking || existing.isSpeaking,
             avatar: p.avatar && p.avatar !== "zap" ? p.avatar : existing.avatar,
             cardBgColor: p.cardBgColor && p.cardBgColor !== "#465B73" ? p.cardBgColor : existing.cardBgColor,
