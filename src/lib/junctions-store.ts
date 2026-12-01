@@ -815,7 +815,8 @@ const activeParticipantTabs = new Map<string, { tabSessionId: string; updatedAt:
 export async function addParticipantToJunction(
   junctionId: string,
   participant: Omit<JunctionParticipant, "joinedAt">,
-  tabSessionId?: string
+  tabSessionId?: string,
+  options?: { replaceGuestIds?: string[] }
 ): Promise<{ success: boolean; error?: string; isLocked?: boolean; junction?: Junction }> {
   const cleanParticipantIdentity = (participant.identity || "").trim().toLowerCase();
 
@@ -833,6 +834,39 @@ export async function addParticipantToJunction(
       success: false,
       error: "Your account has been suspended by YapClub moderation.",
     };
+  }
+
+  // If upgrading from a guest_ session to a registered account, clean up prior guest rows atomically first
+  const replaceGuestIds = Array.from(
+    new Set(
+      (options?.replaceGuestIds || [])
+        .map((id) => (id || "").trim())
+        .filter((id) => id.startsWith("guest_"))
+    )
+  );
+  if (replaceGuestIds.length > 0) {
+    const cleanReplaceSet = new Set(replaceGuestIds.map((id) => id.toLowerCase()));
+    const { data: guestRows } = await supabase
+      .from("junction_participants")
+      .select("id, junction_id, identity")
+      .in("identity", replaceGuestIds);
+
+    const rowsToRemove = (guestRows || []).filter((r) =>
+      cleanReplaceSet.has((r.identity || "").trim().toLowerCase())
+    );
+    if (rowsToRemove.length > 0) {
+      await supabase
+        .from("junction_participants")
+        .delete()
+        .in("id", rowsToRemove.map((r) => r.id));
+
+      const affectedJunctions = Array.from(new Set(rowsToRemove.map((r) => r.junction_id)));
+      for (const r of rowsToRemove) {
+        activeParticipantTabs.delete(`${r.junction_id}:${(r.identity || "").trim().toLowerCase()}`);
+        kickLiveKitParticipant(r.junction_id, r.identity).catch(() => {});
+      }
+      await Promise.allSettled(affectedJunctions.map((jId) => syncCount(jId)));
+    }
   }
 
   const junction = await fetchJunctionWithParticipants(junctionId);
@@ -955,6 +989,33 @@ export async function addParticipantToJunction(
   if (upsertRes.error) {
     console.error("Failed to upsert participant:", upsertRes.error);
     return { success: false, error: "Database error: " + upsertRes.error.message };
+  }
+
+  // Prevent concurrent join race conditions from exceeding room capacity
+  if (!isAlreadyPresent && junction.maxParticipants > 0) {
+    const { data: currentRowsAfter } = await supabase
+      .from("junction_participants")
+      .select("id, joined_at")
+      .eq("junction_id", junctionId)
+      .order("joined_at", { ascending: true });
+
+    if (currentRowsAfter && currentRowsAfter.length > junction.maxParticipants) {
+      const allowedIds = new Set(
+        currentRowsAfter.slice(0, junction.maxParticipants).map((r) => r.id)
+      );
+      if (!allowedIds.has(participantId)) {
+        await supabase
+          .from("junction_participants")
+          .delete()
+          .eq("id", participantId);
+        await syncCount(junctionId);
+        invalidateJunctionsCache();
+        return {
+          success: false,
+          error: `Junction is full (Max ${junction.maxParticipants || 10} seats reached)`,
+        };
+      }
+    }
   }
 
   // Atomically sync exact room count

@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 import { AVAILABLE_AVATARS } from "../ui/UserAvatar";
 import { useGuestUser } from "@/hooks/useGuestUser";
+import { useUser } from "@/hooks/useUser";
 import { COLOR_PALETTES, generateRandomNickname } from "@/lib/guest-utils";
 import { supabase } from "@/lib/supabase";
 import confetti from "canvas-confetti";
@@ -38,6 +39,7 @@ interface LandingWelcomeProps {
 export function LandingWelcome({ initialMode = "guest" }: LandingWelcomeProps) {
   const router = useRouter();
   const { guest, hasCompletedOnboarding, completeOnboarding, isLoaded } = useGuestUser();
+  const { refreshUser } = useUser();
   const { totalOnline, activeRooms, totalRooms } = useLiveStats();
 
   // Mode: "guest" (Instant persona) or "login" (Member auth)
@@ -158,6 +160,8 @@ export function LandingWelcome({ initialMode = "guest" }: LandingWelcomeProps) {
           localStorage.setItem("junction_onboarding_completed", "true");
         } catch {}
 
+        await refreshUser();
+
         // Use direct client-side navigation to apply active session state cleanly
         router.push("/junctions");
       } else {
@@ -201,6 +205,8 @@ export function LandingWelcome({ initialMode = "guest" }: LandingWelcomeProps) {
             }
             throw profileError;
           }
+
+          await refreshUser();
 
           confetti({
             particleCount: 60,
@@ -316,6 +322,8 @@ export function LandingWelcome({ initialMode = "guest" }: LandingWelcomeProps) {
         try {
           localStorage.setItem("junction_onboarding_completed", "true");
         } catch {}
+
+        await refreshUser();
 
         setTimeout(() => {
           router.push("/junctions");
@@ -979,11 +987,12 @@ export function LandingWelcome({ initialMode = "guest" }: LandingWelcomeProps) {
           isOpen={true}
           recoveryCode={newlyCreatedRecoveryCode}
           username={savedUserForRecoveryModal}
-          onClose={() => {
+          onClose={async () => {
             setNewlyCreatedRecoveryCode(null);
             try {
               localStorage.setItem("junction_onboarding_completed", "true");
             } catch {}
+            await refreshUser();
             router.push("/junctions");
           }}
         />

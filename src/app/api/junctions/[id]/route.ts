@@ -98,7 +98,7 @@ export async function POST(
         }
       }
     }
-    const { action, participant, identity, moderatorIdentity, moderatorUserId, requesterRole, targetIdentity, modAction, isLocked, updates, tabSessionId } = body;
+    const { action, participant, identity, moderatorIdentity, moderatorUserId, requesterRole, targetIdentity, modAction, isLocked, updates, tabSessionId, replaceGuestIds } = body;
 
     if (action === "join") {
       if (!participant) {
@@ -162,7 +162,14 @@ export async function POST(
         participant.displayName = participant.name;
       }
 
-      const result = await addParticipantToJunction(params.id, participant, tabSessionId);
+      const verifiedReplaceGuestIds =
+        authUser && userProfile && Array.isArray(replaceGuestIds)
+          ? replaceGuestIds.filter((id: unknown): id is string => typeof id === "string" && id.trim().startsWith("guest_"))
+          : undefined;
+
+      const result = await addParticipantToJunction(params.id, participant, tabSessionId, {
+        replaceGuestIds: verifiedReplaceGuestIds,
+      });
       if (!result.success) {
         return NextResponse.json({ error: result.error, isLocked: (result as any).isLocked }, { status: 400 });
       }

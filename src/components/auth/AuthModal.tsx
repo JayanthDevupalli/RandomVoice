@@ -7,6 +7,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import { X, Lock, User, Loader2, KeyRound, ArrowLeft, CheckCircle2 } from "lucide-react";
 import { generateRecoveryCode } from "@/lib/recovery-utils";
 import { RecoveryCodeModal } from "./RecoveryCodeModal";
+import { useUser } from "@/hooks/useUser";
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -16,6 +17,7 @@ interface AuthModalProps {
 type AuthMode = "login" | "signup" | "recover";
 
 export function AuthModal({ isOpen, onClose }: AuthModalProps) {
+  const { refreshUser } = useUser();
   const [mode, setMode] = useState<AuthMode>("login");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -107,6 +109,8 @@ export function AuthModal({ isOpen, onClose }: AuthModalProps) {
             }
             throw profileError;
           }
+
+          await refreshUser();
 
           // Show the recovery code modal to the newly registered user
           setNewlyCreatedRecoveryCode(generatedCode);

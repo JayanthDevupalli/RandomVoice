@@ -604,6 +604,7 @@ export function JunctionRoom({
   const joinedJunctionIdRef = useRef<string | null>(null);
   const isJoiningRef = useRef<boolean>(false);
   const hasJoinedSuccessfullyRef = useRef<boolean>(false);
+  const hasAttemptedAuthRefreshRef = useRef<boolean>(false);
   const localJoinedAtRef = useRef<number>(Date.now());
   const hasSentUnloadBeacon = useRef<boolean>(false);
   const departedIdentitiesRef = useRef<Set<string>>(new Set());
@@ -3351,6 +3352,22 @@ export function JunctionRoom({
         setConnectionProgress(35);
         setIsConnectingOverlayOpen(true);
 
+        // If a Supabase Auth session exists while UserProvider hasn't hydrated yet (e.g. right after signup),
+        // wait for refreshUser() instead of joining as a duplicate guest_ identity.
+        if (!isRegistered && !hasAttemptedAuthRefreshRef.current) {
+          try {
+            const { data: { session } } = await supabase.auth.getSession();
+            if (session?.user) {
+              hasAttemptedAuthRefreshRef.current = true;
+              await refreshUser?.();
+              if (isMounted) {
+                setJoinAttempt((c) => c + 1);
+              }
+              return false;
+            }
+          } catch {}
+        }
+
         // Read stored session flags to survive page reloads
         const storedModMuted = typeof window !== "undefined" && sessionStorage.getItem(`junction_mod_muted_${junctionId}`) === "true";
         const storedRole = typeof window !== "undefined" ? sessionStorage.getItem(`junction_role_${junctionId}`) : null;
@@ -3389,6 +3406,19 @@ export function JunctionRoom({
           const dId = await getDeviceFingerprint();
           if (dId) (authHeaders as Record<string, string>)["x-device-id"] = dId;
         } catch {}
+        let replaceGuestIds: string[] = [];
+        if (isRegistered && typeof window !== "undefined") {
+          try {
+            const rawPrevGuests = sessionStorage.getItem("yapclub_prev_guest_ids");
+            if (rawPrevGuests) {
+              const parsed = JSON.parse(rawPrevGuests);
+              if (Array.isArray(parsed)) {
+                replaceGuestIds = parsed.filter((id): id is string => typeof id === "string" && id.startsWith("guest_"));
+              }
+            }
+          } catch {}
+        }
+
         const joinPromise = fetch(`/api/junctions/${junctionId}`, {
           method: "POST",
           headers: authHeaders,
@@ -3396,6 +3426,7 @@ export function JunctionRoom({
             action: "join",
             tabSessionId: myTabId,
             participant: selfParticipant,
+            ...(replaceGuestIds.length > 0 ? { replaceGuestIds } : {}),
           }),
         });
 
@@ -3464,6 +3495,15 @@ export function JunctionRoom({
         setConnectionProgress(85);
 
         const myJoinedParticipant = joinData.junction.participants?.find((p: any) => isLocalParticipant(p));
+        if (isRegistered && typeof window !== "undefined") {
+          try {
+            sessionStorage.removeItem("yapclub_prev_guest_ids");
+          } catch {}
+        }
+        if (!myJoinedParticipant && !isRegistered) {
+          // Server upgraded our identity via Bearer token while client state was still guest; sync UserProvider
+          refreshUser?.();
+        }
         if (typeof myJoinedParticipant?.joinedAt === "number" && myJoinedParticipant.joinedAt > 0) {
           localJoinedAtRef.current = myJoinedParticipant.joinedAt;
         }

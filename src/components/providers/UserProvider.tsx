@@ -38,9 +38,87 @@ function resolveUserRole(username?: string, dbRole?: string): UserRole {
   return "user";
 }
 
+function recordPreviousGuestIdentity(explicitId?: string | null) {
+  if (typeof window === "undefined") return;
+  try {
+    const candidates: string[] = [];
+    if (typeof explicitId === "string" && explicitId.startsWith("guest_")) {
+      candidates.push(explicitId);
+    }
+    const raw = localStorage.getItem("junction_guest_profile");
+    if (raw) {
+      const prevGuest = JSON.parse(raw);
+      for (const v of [prevGuest?.id, prevGuest?.username]) {
+        if (typeof v === "string" && v.startsWith("guest_")) {
+          candidates.push(v);
+        }
+      }
+    }
+    if (candidates.length === 0) return;
+
+    const existingRaw = sessionStorage.getItem("yapclub_prev_guest_ids");
+    const existingList: string[] = existingRaw ? JSON.parse(existingRaw) : [];
+    const merged = Array.from(new Set([...existingList, ...candidates]));
+    sessionStorage.setItem("yapclub_prev_guest_ids", JSON.stringify(merged));
+  } catch {}
+}
+
+function buildHybridUserFromProfile(profile: any): {
+  hybridUser: HybridUser;
+  displayName: string;
+  cardBg: string;
+} {
+  const cardBg = (profile.card_bg_color && profile.card_bg_color !== "#465B73")
+    ? profile.card_bg_color
+    : (profile.social_links?.card_bg_color || profile.card_bg_color || "#465B73");
+
+  const rawRole = profile.role || profile.social_links?.role;
+  const userRole = resolveUserRole(profile.username, rawRole);
+  const isUserBanned = userRole === "super_admin" ? false : Boolean(profile.is_banned ?? profile.social_links?.is_banned);
+  const userBannedReason = profile.banned_reason || profile.social_links?.banned_reason || undefined;
+  const displayName = profile.display_name || profile.social_links?.display_name || profile.username;
+
+  return {
+    hybridUser: {
+      id: profile.id,
+      name: displayName,
+      username: profile.username,
+      displayName: displayName,
+      avatar: profile.avatar,
+      color: "#6366F1",
+      cardBgColor: cardBg,
+      bio: profile.bio || "",
+      isRegistered: true,
+      role: userRole,
+      isBanned: isUserBanned,
+      bannedReason: userBannedReason,
+    },
+    displayName,
+    cardBg,
+  };
+}
+
+async function fetchProfileWithRetry(userId: string, maxAttempts = 1, delayMs = 300): Promise<any | null> {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const { data: profile } = await supabase
+      .from("profiles")
+      .select("*")
+      .eq("id", userId)
+      .maybeSingle();
+
+    if (profile) return profile;
+    if (attempt < maxAttempts - 1) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  return null;
+}
+
 function syncGuestStorageWithProfile(profile: any, displayName: string, cardBg: string) {
   if (typeof window === "undefined") return;
   try {
+    // Preserve any prior guest_ IDs so the next room join can atomically replace them
+    recordPreviousGuestIdentity();
     const syncGuest = {
       id: profile.id,
       name: profile.username || displayName,
@@ -76,44 +154,31 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
         const { data: { session } } = await supabase.auth.getSession();
         
         if (session?.user) {
-          const { data: profile } = await supabase
-            .from("profiles")
-            .select("*")
-            .eq("id", session.user.id)
-            .single();
+          const profile = await fetchProfileWithRetry(session.user.id, 3, 250);
 
           if (profile && mounted) {
-            const cardBg = (profile.card_bg_color && profile.card_bg_color !== "#465B73")
-              ? profile.card_bg_color
-              : (profile.social_links?.card_bg_color || profile.card_bg_color || "#465B73");
-
-            const rawRole = profile.role || profile.social_links?.role;
-            const userRole = resolveUserRole(profile.username, rawRole);
-            const isUserBanned = userRole === "super_admin" ? false : Boolean(profile.is_banned ?? profile.social_links?.is_banned);
-            const userBannedReason = profile.banned_reason || profile.social_links?.banned_reason || undefined;
-            const displayName = profile.display_name || profile.social_links?.display_name || profile.username;
-
-            setUser({
-              id: profile.id,
-              name: displayName,
-              username: profile.username,
-              displayName: displayName,
-              avatar: profile.avatar,
-              color: "#6366F1",
-              cardBgColor: cardBg,
-              bio: profile.bio || "",
-              isRegistered: true,
-              role: userRole,
-              isBanned: isUserBanned,
-              bannedReason: userBannedReason,
-            });
+            const { hybridUser, displayName, cardBg } = buildHybridUserFromProfile(profile);
+            setUser(hybridUser);
 
             // Ensure guest local storage and sync events strictly align with registered account identity
             syncGuestStorageWithProfile(profile, displayName, cardBg);
           }
         } else {
           // User is logged out / guest.
-          // Keep existing guest profile intact.
+          // If localStorage still holds a registered profile ID (not a guest_ ID) from an expired session, reset to a fresh guest.
+          try {
+            const raw = localStorage.getItem("junction_guest_profile");
+            if (raw) {
+              const parsed = JSON.parse(raw);
+              if (parsed?.id && !String(parsed.id).startsWith("guest_")) {
+                const freshGuest = generateRandomGuest();
+                localStorage.setItem("junction_guest_profile", JSON.stringify(freshGuest));
+                window.dispatchEvent(
+                  new CustomEvent("yapclub_guest_profile_sync", { detail: { guest: freshGuest, onboarded: true } })
+                );
+              }
+            }
+          } catch {}
         }
       } catch (err) {
         console.warn("Failed to check auth in UserProvider:", err);
@@ -126,39 +191,14 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
 
     // Listen for auth changes (e.g. login/logout)
     const { data: { subscription } } = supabase.auth.onAuthStateChange(async (event, session) => {
-      if (event === 'SIGNED_IN' && session?.user) {
+      if ((event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') && session?.user) {
         try {
-          const { data: profile } = await supabase
-            .from("profiles")
-            .select("*")
-            .eq("id", session.user.id)
-            .single();
+          // Retry briefly during sign-up since Supabase fires SIGNED_IN before profiles.insert() completes
+          const profile = await fetchProfileWithRetry(session.user.id, 6, 300);
 
           if (profile && mounted) {
-            const cardBg = (profile.card_bg_color && profile.card_bg_color !== "#465B73")
-              ? profile.card_bg_color
-              : (profile.social_links?.card_bg_color || profile.card_bg_color || "#465B73");
-
-            const rawRole = profile.role || profile.social_links?.role;
-            const userRole = resolveUserRole(profile.username, rawRole);
-            const isUserBanned = userRole === "super_admin" ? false : Boolean(profile.is_banned ?? profile.social_links?.is_banned);
-            const userBannedReason = profile.banned_reason || profile.social_links?.banned_reason || undefined;
-            const displayName = profile.display_name || profile.social_links?.display_name || profile.username;
-
-            setUser({
-              id: profile.id,
-              name: displayName,
-              username: profile.username,
-              displayName: displayName,
-              avatar: profile.avatar,
-              color: "#6366F1",
-              cardBgColor: cardBg,
-              bio: profile.bio || "",
-              isRegistered: true,
-              role: userRole,
-              isBanned: isUserBanned,
-              bannedReason: userBannedReason,
-            });
+            const { hybridUser, displayName, cardBg } = buildHybridUserFromProfile(profile);
+            setUser(hybridUser);
 
             // Immediately synchronize guest profile cache so legacy guest callers receive registered identity
             syncGuestStorageWithProfile(profile, displayName, cardBg);
@@ -233,6 +273,13 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
+  // Capture in-memory guest_ ID when upgrading to a registered user so rooms can replace it atomically
+  useEffect(() => {
+    if (user?.isRegistered && guest?.id && guest.id.startsWith("guest_")) {
+      recordPreviousGuestIdentity(guest.id);
+    }
+  }, [user?.isRegistered, guest?.id]);
+
   // Targeted Real-time subscription to update profile & ban status strictly for the active user
   useEffect(() => {
     if (!user?.id || !user.isRegistered) return;
@@ -298,38 +345,11 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
     try {
       const { data: { session } } = await supabase.auth.getSession();
       if (session?.user) {
-        const { data: profile } = await supabase
-          .from("profiles")
-          .select("*")
-          .eq("id", session.user.id)
-          .single();
+        const profile = await fetchProfileWithRetry(session.user.id, 4, 250);
 
         if (profile) {
-          const cardBg = (profile.card_bg_color && profile.card_bg_color !== "#465B73")
-            ? profile.card_bg_color
-            : (profile.social_links?.card_bg_color || profile.card_bg_color || "#465B73");
-
-          const rawRole = profile.role || profile.social_links?.role;
-          const userRole = resolveUserRole(profile.username, rawRole);
-          const isUserBanned = userRole === "super_admin" ? false : Boolean(profile.is_banned ?? profile.social_links?.is_banned);
-          const userBannedReason = profile.banned_reason || profile.social_links?.banned_reason || undefined;
-          const displayName = profile.display_name || profile.social_links?.display_name || profile.username;
-
-          setUser({
-            id: profile.id,
-            name: displayName,
-            username: profile.username,
-            displayName: displayName,
-            avatar: profile.avatar,
-            color: "#6366F1",
-            cardBgColor: cardBg,
-            bio: profile.bio || "",
-            isRegistered: true,
-            role: userRole,
-            isBanned: isUserBanned,
-            bannedReason: userBannedReason,
-          });
-
+          const { hybridUser, displayName, cardBg } = buildHybridUserFromProfile(profile);
+          setUser(hybridUser);
           syncGuestStorageWithProfile(profile, displayName, cardBg);
         }
       }
