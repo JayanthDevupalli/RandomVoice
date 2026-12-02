@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { WebhookReceiver } from "livekit-server-sdk";
-import { removeParticipantFromJunction } from "@/lib/junctions-store";
+import {
+  removeParticipantFromJunction,
+  syncCount,
+  finalizeEmptyJunctionIfNeeded,
+} from "@/lib/junctions-store";
 import { createClient } from "@supabase/supabase-js";
 
 export const dynamic = "force-dynamic";
@@ -38,14 +42,17 @@ export async function POST(request: NextRequest) {
     const participantIdentity = event.participant?.identity;
 
     if (eventType === "participant_left" && roomName && participantIdentity) {
-      await removeParticipantFromJunction(roomName, participantIdentity);
+      await removeParticipantFromJunction(roomName, participantIdentity, {
+        source: "livekit_webhook",
+      });
     } else if (eventType === "room_finished" && roomName) {
       if (serviceKey && url) {
         const adminSb = createClient(url, serviceKey, {
           auth: { autoRefreshToken: false, persistSession: false },
         });
         await adminSb.from("junction_participants").delete().eq("junction_id", roomName);
-        await adminSb.from("junctions").update({ current_count: 0 }).eq("id", roomName);
+        await syncCount(roomName);
+        await finalizeEmptyJunctionIfNeeded(roomName);
       }
     }
 

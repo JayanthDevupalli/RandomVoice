@@ -43,11 +43,12 @@ export async function GET(
     const action = searchParams.get("action");
     const identity = searchParams.get("identity") || searchParams.get("username") || "";
     const tabSessionId = searchParams.get("tabSessionId") || "";
+    const joinNonce = searchParams.get("joinNonce") || "";
 
     if (action === "leave" && identity) {
-      await removeParticipantFromJunction(params.id, identity, { tabSessionId });
+      await removeParticipantFromJunction(params.id, identity, { tabSessionId, joinNonce });
     } else if (identity) {
-      touchParticipantHeartbeat(params.id, identity);
+      await touchParticipantHeartbeat(params.id, identity, { tabSessionId, joinNonce });
     }
 
     const junction = await getJunctionById(params.id);
@@ -98,7 +99,29 @@ export async function POST(
         }
       }
     }
-    const { action, participant, identity, moderatorIdentity, moderatorUserId, requesterRole, targetIdentity, modAction, isLocked, updates, tabSessionId, replaceGuestIds } = body;
+    const { action, participant, identity, moderatorIdentity, moderatorUserId, requesterRole, targetIdentity, modAction, isLocked, updates, tabSessionId, joinNonce, replaceGuestIds } = body;
+
+    if (action === "heartbeat") {
+      const { identities, participantId, userId } = body;
+      const allIdentities: string[] = Array.from(
+        new Set(
+          [
+            identity,
+            participantId,
+            userId,
+            ...(Array.isArray(identities) ? identities : []),
+          ].filter(Boolean)
+        )
+      );
+      if (allIdentities.length > 0) {
+        await touchParticipantHeartbeat(params.id, identity || allIdentities[0], {
+          identities: allIdentities,
+          tabSessionId,
+          joinNonce,
+        });
+      }
+      return NextResponse.json({ ok: true });
+    }
 
     if (action === "join") {
       if (!participant) {
@@ -169,6 +192,7 @@ export async function POST(
 
       const result = await addParticipantToJunction(params.id, participant, tabSessionId, {
         replaceGuestIds: verifiedReplaceGuestIds,
+        joinNonce,
       });
       if (!result.success) {
         return NextResponse.json({ error: result.error, isLocked: (result as any).isLocked }, { status: 400 });
@@ -301,7 +325,7 @@ export async function POST(
     }
 
     if (action === "leave") {
-      const { identity, identities, participantId, userId } = body;
+      const { identity, identities, participantId, userId, source } = body;
       const allIdentities: string[] = Array.from(
         new Set(
           [
@@ -321,6 +345,8 @@ export async function POST(
         participantId,
         userId,
         tabSessionId,
+        joinNonce,
+        source,
       });
       const junction = await getJunctionById(params.id);
       return NextResponse.json({ junction });

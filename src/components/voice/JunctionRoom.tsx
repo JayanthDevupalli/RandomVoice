@@ -23,6 +23,9 @@ import {
   claimJunctionSession,
   releaseJunctionSession,
   listenToTabSessionEvents,
+  sendLeaveBeacon,
+  markLeaveBeaconSent,
+  hasLeaveBeaconBeenSent,
 } from "@/lib/junction-tab-coordinator";
 import {
   Mic,
@@ -358,6 +361,7 @@ function LiveKitDataSync({
             action: "leave",
             identity: pIdentity,
             participantId: pSid,
+            source: "peer_eviction",
           }),
         })
           .catch(() => { })
@@ -607,8 +611,35 @@ export function JunctionRoom({
   const hasAttemptedAuthRefreshRef = useRef<boolean>(false);
   const localJoinedAtRef = useRef<number>(Date.now());
   const hasSentUnloadBeacon = useRef<boolean>(false);
+  const joinNonceRef = useRef<string>("");
+  const isLeavingRef = useRef<boolean>(false);
+  isLeavingRef.current = isLeaving;
   const departedIdentitiesRef = useRef<Set<string>>(new Set());
   const joinedAtMapRef = useRef<Map<string, number>>(new Map());
+
+  const latestSessionRef = useRef({
+    junctionId,
+    myIdentity,
+    myId,
+    userId: user?.id,
+    username: user?.username,
+    guestId: guest?.id,
+  });
+  latestSessionRef.current = {
+    junctionId,
+    myIdentity,
+    myId,
+    userId: user?.id,
+    username: user?.username,
+    guestId: guest?.id,
+  };
+
+  const getAllLocalIdentities = useCallback(() => {
+    const s = latestSessionRef.current;
+    return Array.from(
+      new Set([s.myIdentity, s.myId, s.userId, s.username, s.guestId].filter(Boolean) as string[])
+    );
+  }, []);
 
   const markParticipantDeparted = useCallback((...identifiers: (string | undefined | null)[]) => {
     identifiers.forEach((id) => {
@@ -1328,22 +1359,17 @@ export function JunctionRoom({
 
     // 3. Fire-and-forget database leave request in the background
     const myTabId = getTabId();
-    const leavePayload = JSON.stringify({
+    hasSentUnloadBeacon.current = true;
+    markLeaveBeaconSent(junctionId, joinNonceRef.current);
+    sendLeaveBeacon(junctionId, {
       action: "leave",
       identity: myIdentity,
       participantId: myId,
+      userId: user?.id,
+      identities: getAllLocalIdentities(),
       tabSessionId: myTabId,
+      joinNonce: joinNonceRef.current,
     });
-    if (typeof navigator !== "undefined" && navigator.sendBeacon) {
-      navigator.sendBeacon(`/api/junctions/${junctionId}`, new Blob([leavePayload], { type: "application/json" }));
-    } else {
-      fetch(`/api/junctions/${junctionId}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: leavePayload,
-        keepalive: true,
-      }).catch(() => { });
-    }
 
     // 4. Instantly switch active junction session & route without waiting
     setActiveJunctionId(targetJunctionId);
@@ -2253,7 +2279,11 @@ export function JunctionRoom({
     lastPollTimeRef.current = now;
 
     try {
-      const pollUrl = `/api/junctions/${junctionId}${myIdentity ? `?identity=${encodeURIComponent(myIdentity)}` : ""}`;
+      const pollParams = new URLSearchParams();
+      if (myIdentity) pollParams.set("identity", myIdentity);
+      pollParams.set("tabSessionId", getTabId());
+      if (joinNonceRef.current) pollParams.set("joinNonce", joinNonceRef.current);
+      const pollUrl = `/api/junctions/${junctionId}?${pollParams.toString()}`;
       const pollRes = await fetch(pollUrl, {
         cache: "no-store",
         headers: { "Cache-Control": "no-cache" },
@@ -2296,7 +2326,14 @@ export function JunctionRoom({
           });
 
           // Self-healing: if I am in this junction, keep myself in participants locally
-          if (hasJoinedSuccessfullyRef.current && joinedJunctionIdRef.current === junctionId && !localInServer) {
+          if (
+            hasJoinedSuccessfullyRef.current &&
+            joinedJunctionIdRef.current === junctionId &&
+            !localInServer &&
+            !isLeavingRef.current &&
+            !hasSentUnloadBeacon.current &&
+            !hasLeaveBeaconBeenSent(junctionId, joinNonceRef.current)
+          ) {
             const localFromPrev = prev.find((p) => isLocalParticipant(p));
             const originalJoinedAt = localFromPrev?.joinedAt || localJoinedAtRef.current || Date.now();
             const selfParticipant: JunctionParticipant = localFromPrev || {
@@ -2328,6 +2365,7 @@ export function JunctionRoom({
                   body: JSON.stringify({
                     action: "join",
                     tabSessionId: getTabId(),
+                    joinNonce: joinNonceRef.current,
                     participant: {
                       id: myId,
                       identity: myIdentity,
@@ -3230,11 +3268,41 @@ export function JunctionRoom({
   const onRoomMessageRef = useRef(onRoomMessage);
   onRoomMessageRef.current = onRoomMessage;
 
-  // Continuous Room Sync Effect: 5s background heartbeat & Shared Supabase Realtime channel
+  // Continuous Room Sync Effect: 8s lightweight heartbeat & Shared Supabase Realtime channel
   useEffect(() => {
     let isMounted = true;
     let timerId: NodeJS.Timeout;
+    let heartbeatTimerId: NodeJS.Timeout;
     let debounceTimer: NodeJS.Timeout | null = null;
+
+    const sendHeartbeat = () => {
+      if (
+        !isMounted ||
+        !hasJoinedSuccessfullyRef.current ||
+        joinedJunctionIdRef.current !== junctionId ||
+        isJoiningRef.current ||
+        isLeavingRef.current ||
+        isWaitingRoomRef.current ||
+        hasSentUnloadBeacon.current
+      ) {
+        return;
+      }
+      const s = latestSessionRef.current;
+      if (!s.myIdentity) return;
+      fetch(`/api/junctions/${junctionId}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "heartbeat",
+          identity: s.myIdentity,
+          participantId: s.myId,
+          userId: s.userId,
+          identities: getAllLocalIdentities(),
+          tabSessionId: getTabId(),
+          joinNonce: joinNonceRef.current,
+        }),
+      }).catch(() => {});
+    };
 
     const triggerDebouncedPoll = () => {
       if (debounceTimer) clearTimeout(debounceTimer);
@@ -3254,6 +3322,8 @@ export function JunctionRoom({
       }
     };
 
+    // Fast 8s heartbeat keeps DB session alive while tab is open (detects killed mobile apps quickly)
+    heartbeatTimerId = setInterval(sendHeartbeat, 8000);
     // Periodic safety sync (20s) - real-time sync is handled instantly by Supabase Realtime & LiveKit WebRTC
     timerId = setTimeout(runPoll, 20000);
 
@@ -3328,12 +3398,13 @@ export function JunctionRoom({
     return () => {
       isMounted = false;
       clearTimeout(timerId);
+      clearInterval(heartbeatTimerId);
       if (debounceTimer) clearTimeout(debounceTimer);
       supabaseChannelRef.current = null;
       supabase.removeChannel(roomChannel);
       supabase.removeChannel(userUpdatesChannel);
     };
-  }, [junctionId]);
+  }, [junctionId, getAllLocalIdentities]);
 
   // Join Room & LiveKit Connection Effect
   useEffect(() => {
@@ -3343,6 +3414,9 @@ export function JunctionRoom({
     if (joinedJunctionIdRef.current === junctionId || isJoiningRef.current) {
       return;
     }
+    const currentJoinNonce = `jn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    joinNonceRef.current = currentJoinNonce;
+    hasSentUnloadBeacon.current = false;
     isJoiningRef.current = true;
     hasJoinedSuccessfullyRef.current = false;
 
@@ -3380,7 +3454,15 @@ export function JunctionRoom({
 
         // Claim exclusive tab session across browser tabs
         const myTabId = getTabId();
-        claimJunctionSession(junctionId, joinIdentity, junction?.name);
+        const joinIdentities = Array.from(
+          new Set([joinIdentity, myId, user?.id, user?.username, guest?.id].filter(Boolean) as string[])
+        );
+        claimJunctionSession(junctionId, joinIdentity, junction?.name, {
+          participantId: myId,
+          userId: user?.id,
+          identities: joinIdentities,
+          joinNonce: currentJoinNonce,
+        });
 
         const selfParticipant: JunctionParticipant = {
           id: myId,
@@ -3425,6 +3507,7 @@ export function JunctionRoom({
           body: JSON.stringify({
             action: "join",
             tabSessionId: myTabId,
+            joinNonce: currentJoinNonce,
             participant: selfParticipant,
             ...(replaceGuestIds.length > 0 ? { replaceGuestIds } : {}),
           }),
@@ -3584,11 +3667,15 @@ export function JunctionRoom({
     loadAndJoinJunction();
 
     return () => {
-      const wasJoined = hasJoinedSuccessfullyRef.current;
+      const wasJoinedOrJoining =
+        hasJoinedSuccessfullyRef.current ||
+        isJoiningRef.current ||
+        joinedJunctionIdRef.current === junctionId;
       isMounted = false;
       isRealUnmount.current = true;
       isJoiningRef.current = false;
       hasJoinedSuccessfullyRef.current = false;
+      joinedJunctionIdRef.current = null;
 
       pendingChatSyncTimersRef.current.forEach((t) => clearTimeout(t));
       pendingChatSyncTimersRef.current.clear();
@@ -3614,7 +3701,7 @@ export function JunctionRoom({
       }
 
       // If local user holds AUX cord, release it before unmounting
-      if (wasJoined && isLocalIdentity(musicStateRef.current.auxHolderIdentity || "")) {
+      if (wasJoinedOrJoining && isLocalIdentity(musicStateRef.current.auxHolderIdentity || "")) {
         broadcastRoomUpdate({
           type: "music_aux_release",
           payload: { previousIdentity: myIdentity },
@@ -3622,43 +3709,57 @@ export function JunctionRoom({
       }
 
       // If user navigated away without clicking Leave button, guarantee database exit
-      if (wasJoined && !hasSentUnloadBeacon.current) {
+      if (
+        wasJoinedOrJoining &&
+        !hasSentUnloadBeacon.current &&
+        !hasLeaveBeaconBeenSent(junctionId, currentJoinNonce)
+      ) {
         const myTabId = getTabId();
         const activeSession = getActiveTabSession();
         // If another active tab explicitly claimed the session, don't evict the other tab
         if (!activeSession || activeSession.tabId === myTabId) {
           hasSentUnloadBeacon.current = true;
+          markLeaveBeaconSent(junctionId, currentJoinNonce);
           releaseJunctionSession(junctionId);
-          const payload = JSON.stringify({
+          const s = latestSessionRef.current;
+          sendLeaveBeacon(junctionId, {
             action: "leave",
             identity: myIdentity,
             participantId: myId,
+            userId: s.userId,
+            identities: Array.from(
+              new Set([myIdentity, myId, s.userId, s.username, s.guestId].filter(Boolean) as string[])
+            ),
             tabSessionId: myTabId,
+            joinNonce: currentJoinNonce,
           });
-
-          if (typeof navigator !== "undefined" && navigator.sendBeacon) {
-            navigator.sendBeacon(`/api/junctions/${junctionId}`, new Blob([payload], { type: "text/plain" }));
-          } else {
-            fetch(`/api/junctions/${junctionId}`, {
-              method: "POST",
-              headers: { "Content-Type": "text/plain" },
-              body: payload,
-              keepalive: true,
-            }).catch(() => { });
-          }
         }
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [junctionId, myIdentity, myId, joinAttempt]);
 
-  // Clean disconnect on tab close, window reload, or pagehide
+  // Clean disconnect on tab close, window reload, or pagehide (including mobile browsers)
   useEffect(() => {
-    const handleUnload = (e?: any) => {
-      // Don't leave if this is just a bfcache freeze where page might be restored
-      if (e && e.persisted) return;
-      if (hasSentUnloadBeacon.current) return;
-      if (!hasJoinedSuccessfullyRef.current && !joinedJunctionIdRef.current) return;
+    const handleUnload = () => {
+      const s = latestSessionRef.current;
+      const activeNonce = joinNonceRef.current;
+
+      // Cancel waiting room knock if departing while waiting for host admission
+      if (isWaitingRoomRef.current && !hasJoinedSuccessfullyRef.current) {
+        sendLeaveBeacon(junctionId, {
+          action: "cancel_knock",
+          identity: s.myIdentity,
+        });
+      }
+
+      if (
+        !hasJoinedSuccessfullyRef.current &&
+        !isJoiningRef.current &&
+        joinedJunctionIdRef.current !== junctionId
+      ) {
+        return;
+      }
 
       const myTabId = getTabId();
       const activeSession = getActiveTabSession();
@@ -3667,7 +3768,6 @@ export function JunctionRoom({
         return;
       }
 
-      hasSentUnloadBeacon.current = true;
       try {
         if (typeof window !== "undefined") {
           sessionStorage.removeItem("yapclub_active_junction_id");
@@ -3699,50 +3799,75 @@ export function JunctionRoom({
         if (isLocalIdentity(musicStateRef.current.auxHolderIdentity || "")) {
           broadcastRoomUpdate({
             type: "music_aux_release",
-            payload: { previousIdentity: myIdentity },
+            payload: { previousIdentity: s.myIdentity },
+          });
+        }
+
+        if (!hasSentUnloadBeacon.current && !hasLeaveBeaconBeenSent(junctionId, activeNonce)) {
+          hasSentUnloadBeacon.current = true;
+          markLeaveBeaconSent(junctionId, activeNonce);
+          sendLeaveBeacon(junctionId, {
+            action: "leave",
+            identity: s.myIdentity,
+            participantId: s.myId,
+            userId: s.userId,
+            identities: getAllLocalIdentities(),
+            tabSessionId: myTabId,
+            joinNonce: activeNonce,
           });
         }
 
         releaseJunctionSession(junctionId);
-
-        const payload = JSON.stringify({
-          action: "leave",
-          identity: myIdentity,
-          participantId: myId,
-          tabSessionId: myTabId,
-        });
-
-        // 1. sendBeacon with text/plain (avoids CORS preflight cancellation during unload)
-        if (typeof navigator !== "undefined" && navigator.sendBeacon) {
-          navigator.sendBeacon(`/api/junctions/${junctionId}`, new Blob([payload], { type: "text/plain" }));
-        } else {
-          // 2. keepalive fetch with text/plain
-          fetch(`/api/junctions/${junctionId}`, {
-            method: "POST",
-            headers: { "Content-Type": "text/plain" },
-            body: payload,
-            keepalive: true,
-          }).catch(() => { });
-        }
       } catch (e) { }
+    };
+
+    const handlePageShow = (e: PageTransitionEvent) => {
+      if (
+        e.persisted &&
+        typeof window !== "undefined" &&
+        window.location.pathname.startsWith("/junction/")
+      ) {
+        hasSentUnloadBeacon.current = false;
+        retryJoin();
+      }
     };
 
     const handleVisibility = () => {
       if (document.visibilityState === "visible" && hasJoinedSuccessfullyRef.current) {
-        pollJunctionRef.current();
+        const s = latestSessionRef.current;
+        if (s.myIdentity && !isLeavingRef.current && !hasSentUnloadBeacon.current) {
+          fetch(`/api/junctions/${junctionId}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              action: "heartbeat",
+              identity: s.myIdentity,
+              participantId: s.myId,
+              userId: s.userId,
+              identities: getAllLocalIdentities(),
+              tabSessionId: getTabId(),
+              joinNonce: joinNonceRef.current,
+            }),
+          }).catch(() => {});
+        }
+        pollJunctionRef.current(true);
       }
     };
 
     window.addEventListener("beforeunload", handleUnload);
     window.addEventListener("pagehide", handleUnload);
+    window.addEventListener("unload", handleUnload);
+    window.addEventListener("pageshow", handlePageShow);
     document.addEventListener("visibilitychange", handleVisibility);
 
     return () => {
       window.removeEventListener("beforeunload", handleUnload);
       window.removeEventListener("pagehide", handleUnload);
+      window.removeEventListener("unload", handleUnload);
+      window.removeEventListener("pageshow", handlePageShow);
       document.removeEventListener("visibilitychange", handleVisibility);
     };
-  }, [junctionId, myIdentity, myId, joinAttempt]);
+  }, [junctionId, myIdentity, myId, joinAttempt, getAllLocalIdentities, isLocalIdentity, broadcastRoomUpdate, mediaStream, retryJoin]);
 
   // Listen to cross-tab session takeover events
   useEffect(() => {
@@ -4543,6 +4668,7 @@ export function JunctionRoom({
         sessionStorage.removeItem("yapclub_active_junction_id");
       }
       hasSentUnloadBeacon.current = true;
+      markLeaveBeaconSent(junctionId, joinNonceRef.current);
 
       const myTabId = getTabId();
       releaseJunctionSession(junctionId);
@@ -4552,24 +4678,28 @@ export function JunctionRoom({
         identity: myIdentity,
         participantId: myId,
         userId: user?.id,
+        identities: getAllLocalIdentities(),
         tabSessionId: myTabId,
+        joinNonce: joinNonceRef.current,
       };
       const leavePayload = JSON.stringify(leavePayloadObj);
 
       // 4. Await database leave request so the server removes the participant completely
+      let leaveSucceeded = false;
       try {
-        await fetch(`/api/junctions/${junctionId}`, {
+        const leaveRes = await fetch(`/api/junctions/${junctionId}`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: leavePayload,
         });
+        leaveSucceeded = leaveRes.ok;
       } catch (e) {
         console.warn("Failed to complete leave API call:", e);
       }
 
-      // Fallback keepalive beacon
-      if (typeof navigator !== "undefined" && navigator.sendBeacon) {
-        navigator.sendBeacon(`/api/junctions/${junctionId}`, new Blob([leavePayload], { type: "application/json" }));
+      // Fallback keepalive beacon only if awaited fetch failed
+      if (!leaveSucceeded) {
+        sendLeaveBeacon(junctionId, leavePayloadObj);
       }
 
       // 5. Cleanly disconnect LiveKit and immediately stop all local microphone tracks

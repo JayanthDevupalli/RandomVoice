@@ -1,6 +1,25 @@
 import { RoomServiceClient } from "livekit-server-sdk";
 
+const LIVEKIT_API_TIMEOUT_MS = 2500;
+
+export function isRealLiveKitConfigured(): boolean {
+  const url = process.env.LIVEKIT_URL || process.env.NEXT_PUBLIC_LIVEKIT_URL || "";
+  const apiKey = process.env.LIVEKIT_API_KEY || "";
+  const apiSecret = process.env.LIVEKIT_API_SECRET || "";
+  return Boolean(
+    url &&
+      !url.includes("demo.livekit.cloud") &&
+      apiKey &&
+      apiSecret &&
+      apiKey !== "devkey" &&
+      apiSecret !== "secret"
+  );
+}
+
 export function getLiveKitRoomService(): RoomServiceClient | null {
+  if (!isRealLiveKitConfigured()) {
+    return null;
+  }
   const url = process.env.LIVEKIT_URL || process.env.NEXT_PUBLIC_LIVEKIT_URL || "";
   const host = url.replace("wss://", "https://").replace("ws://", "http://");
   const apiKey = process.env.LIVEKIT_API_KEY || "";
@@ -10,6 +29,22 @@ export function getLiveKitRoomService(): RoomServiceClient | null {
     return null;
   }
   return new RoomServiceClient(host, apiKey, apiSecret);
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("LiveKit API timeout")), timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
 }
 
 /**
@@ -62,7 +97,7 @@ export async function getActiveLiveKitParticipants(room: string): Promise<Set<st
   try {
     const svc = getLiveKitRoomService();
     if (!svc) return null;
-    const participants = await svc.listParticipants(room);
+    const participants = await withTimeout(svc.listParticipants(room), LIVEKIT_API_TIMEOUT_MS);
     return new Set(
       participants
         .map((p) => (p.identity || "").toLowerCase().trim())
@@ -91,7 +126,7 @@ export async function getActiveLiveKitRooms(): Promise<Map<string, number> | nul
   try {
     const svc = getLiveKitRoomService();
     if (!svc) return null;
-    const rooms = await svc.listRooms();
+    const rooms = await withTimeout(svc.listRooms(), LIVEKIT_API_TIMEOUT_MS);
     const map = new Map<string, number>();
     for (const r of rooms) {
       map.set(r.name, r.numParticipants || 0);

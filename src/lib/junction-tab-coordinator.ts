@@ -5,6 +5,10 @@ export interface ActiveTabSession {
   junctionId: string;
   junctionName?: string;
   identity: string;
+  participantId?: string;
+  userId?: string;
+  identities?: string[];
+  joinNonce?: string;
   lastHeartbeat: number;
 }
 
@@ -109,6 +113,63 @@ export function isCurrentTabActiveOwner(junctionId?: string): boolean {
   return true;
 }
 
+const sentLeaveBeacons = new Set<string>();
+
+function getLeaveBeaconKey(junctionId: string, joinNonce?: string): string {
+  return `${junctionId}:${joinNonce || "default"}`;
+}
+
+export function markLeaveBeaconSent(junctionId: string, joinNonce?: string): void {
+  sentLeaveBeacons.add(getLeaveBeaconKey(junctionId, joinNonce));
+  if (joinNonce) {
+    sentLeaveBeacons.add(getLeaveBeaconKey(junctionId));
+  }
+}
+
+export function hasLeaveBeaconBeenSent(junctionId: string, joinNonce?: string): boolean {
+  if (joinNonce && sentLeaveBeacons.has(getLeaveBeaconKey(junctionId, joinNonce))) {
+    return true;
+  }
+  return sentLeaveBeacons.has(getLeaveBeaconKey(junctionId));
+}
+
+export function clearLeaveBeaconMark(junctionId: string, joinNonce?: string): void {
+  sentLeaveBeacons.delete(getLeaveBeaconKey(junctionId));
+  if (joinNonce) {
+    sentLeaveBeacons.delete(getLeaveBeaconKey(junctionId, joinNonce));
+  }
+}
+
+/**
+ * Send a reliable fire-and-forget leave beacon during tab close or unload.
+ * Falls back to keepalive fetch if sendBeacon is unavailable or returns false.
+ */
+export function sendLeaveBeacon(junctionId: string, payloadObj: Record<string, any>): void {
+  if (typeof window === "undefined" || !junctionId) return;
+  const payload = JSON.stringify(payloadObj);
+  const url = `/api/junctions/${junctionId}`;
+
+  let beaconQueued = false;
+  if (typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
+    try {
+      beaconQueued = navigator.sendBeacon(url, new Blob([payload], { type: "text/plain" }));
+    } catch {
+      beaconQueued = false;
+    }
+  }
+
+  if (!beaconQueued && typeof fetch === "function") {
+    try {
+      fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain" },
+        body: payload,
+        keepalive: true,
+      }).catch(() => {});
+    } catch {}
+  }
+}
+
 /**
  * Claim exclusive voice session for this tab.
  * Broadcasts to all other tabs to immediately yield and shut down any active audio.
@@ -116,17 +177,39 @@ export function isCurrentTabActiveOwner(junctionId?: string): boolean {
 export function claimJunctionSession(
   junctionId: string,
   identity: string,
-  junctionName?: string
+  junctionName?: string,
+  meta?: {
+    participantId?: string;
+    userId?: string;
+    identities?: string[];
+    joinNonce?: string;
+  }
 ): void {
   if (typeof window === "undefined") return;
   const myTabId = getTabId();
+  const existingSameTab = getActiveTabSession();
+  const isSameTabAndRoom =
+    existingSameTab && existingSameTab.tabId === myTabId && existingSameTab.junctionId === junctionId;
+
+  // Never downgrade an already-resolved participant identity back to placeholder "User"
+  const resolvedIdentity =
+    identity === "User" && isSameTabAndRoom && existingSameTab.identity && existingSameTab.identity !== "User"
+      ? existingSameTab.identity
+      : identity;
+
   const session: ActiveTabSession = {
     tabId: myTabId,
     junctionId,
-    junctionName,
-    identity,
+    junctionName: junctionName || (isSameTabAndRoom ? existingSameTab.junctionName : undefined),
+    identity: resolvedIdentity,
+    participantId: meta?.participantId ?? (isSameTabAndRoom ? existingSameTab.participantId : undefined),
+    userId: meta?.userId ?? (isSameTabAndRoom ? existingSameTab.userId : undefined),
+    identities: meta?.identities ?? (isSameTabAndRoom ? existingSameTab.identities : undefined),
+    joinNonce: meta?.joinNonce ?? (isSameTabAndRoom ? existingSameTab.joinNonce : undefined),
     lastHeartbeat: Date.now(),
   };
+
+  clearLeaveBeaconMark(junctionId, session.joinNonce);
 
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(session));
@@ -138,8 +221,8 @@ export function claimJunctionSession(
     type: "SESSION_CLAIMED",
     tabId: myTabId,
     junctionId,
-    junctionName,
-    identity,
+    junctionName: session.junctionName,
+    identity: resolvedIdentity,
     timestamp: Date.now(),
   };
 

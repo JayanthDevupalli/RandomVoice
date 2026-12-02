@@ -9,6 +9,9 @@ import {
   claimJunctionSession,
   releaseJunctionSession,
   listenToTabSessionEvents,
+  sendLeaveBeacon,
+  markLeaveBeaconSent,
+  hasLeaveBeaconBeenSent,
 } from "@/lib/junction-tab-coordinator";
 
 interface ActiveJunctionContextType {
@@ -42,8 +45,6 @@ export function ActiveJunctionProvider({ children }: { children: React.ReactNode
   const [activeJunctionId, setActiveJunctionIdState] = useState<string | null>(() => {
     if (typeof window !== "undefined") {
       try {
-        const nav = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
-        const isReload = nav?.type === "reload" || (performance as any).navigation?.type === 1;
         const isJunctionPath = window.location.pathname.startsWith("/junction/");
         const stored = sessionStorage.getItem("yapclub_active_junction_id");
 
@@ -57,8 +58,9 @@ export function ActiveJunctionProvider({ children }: { children: React.ReactNode
           return null;
         }
 
-        // Only restore active junction if page is refreshed or user is actively on a /junction/ URL
-        if (stored && (isReload || isJunctionPath)) {
+        // Only restore active junction if user is actively on a /junction/ URL.
+        // Non-junction pages must not resurrect killed/crashed sessions when the browser reopens.
+        if (stored && isJunctionPath) {
           return stored;
         } else {
           sessionStorage.removeItem("yapclub_active_junction_id");
@@ -119,23 +121,51 @@ export function ActiveJunctionProvider({ children }: { children: React.ReactNode
           const myTabId = getTabId();
           const activeSession = getActiveTabSession();
           const identity = activeSession?.identity;
-          if (identity) {
-            const payload = JSON.stringify({
+          if (
+            identity &&
+            identity !== "User" &&
+            !hasLeaveBeaconBeenSent(junctionId, activeSession?.joinNonce)
+          ) {
+            markLeaveBeaconSent(junctionId, activeSession?.joinNonce);
+            sendLeaveBeacon(junctionId, {
               action: "leave",
               identity,
+              participantId: activeSession?.participantId,
+              userId: activeSession?.userId,
+              identities: activeSession?.identities,
               tabSessionId: myTabId,
+              joinNonce: activeSession?.joinNonce,
             });
-            if (typeof navigator !== "undefined" && navigator.sendBeacon) {
-              navigator.sendBeacon(`/api/junctions/${junctionId}`, new Blob([payload], { type: "text/plain" }));
-            }
           }
           releaseJunctionSession(junctionId);
         }
       } catch {}
     };
 
+    const handlePageShow = (e: PageTransitionEvent) => {
+      if (e.persisted && typeof window !== "undefined") {
+        if (window.location.pathname.startsWith("/junction/")) {
+          const urlId = window.location.pathname.split("/junction/")[1]?.split("/")[0];
+          if (urlId) {
+            sessionStorage.setItem("yapclub_active_junction_id", urlId);
+            setActiveJunctionIdState(urlId);
+          }
+        } else {
+          setActiveJunctionIdState(null);
+        }
+      }
+    };
+
+    window.addEventListener("beforeunload", handleUnload);
     window.addEventListener("pagehide", handleUnload);
-    return () => window.removeEventListener("pagehide", handleUnload);
+    window.addEventListener("unload", handleUnload);
+    window.addEventListener("pageshow", handlePageShow);
+    return () => {
+      window.removeEventListener("beforeunload", handleUnload);
+      window.removeEventListener("pagehide", handleUnload);
+      window.removeEventListener("unload", handleUnload);
+      window.removeEventListener("pageshow", handlePageShow);
+    };
   }, []);
 
   const setActiveJunctionId = useCallback((id: string | null) => {

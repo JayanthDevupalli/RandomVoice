@@ -6,6 +6,7 @@ import {
   muteLiveKitParticipant,
   getActiveLiveKitParticipants,
   getActiveLiveKitRooms,
+  isRealLiveKitConfigured,
 } from "./livekit-server";
 
 const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -72,9 +73,18 @@ export function cancelWaitingKnock(junctionId: string, targetIdentity: string): 
   return true;
 }
 
+const WAITING_KNOCK_EXPIRY_MS = 120_000;
+
 export function getWaitingGuests(junctionId: string): WaitingGuest[] {
   const waitingMap = waitingGuestsByJunction.get(junctionId);
-  return waitingMap ? Array.from(waitingMap.values()) : [];
+  if (!waitingMap) return [];
+  const now = Date.now();
+  for (const [k, g] of Array.from(waitingMap.entries())) {
+    if (now - (g.knockedAt || 0) > WAITING_KNOCK_EXPIRY_MS) {
+      waitingMap.delete(k);
+    }
+  }
+  return Array.from(waitingMap.values());
 }
 
 export function isIdentityAdmitted(junctionId: string, identity?: string): boolean {
@@ -113,6 +123,7 @@ interface ParticipantRow {
   avatar: string;
   color: string;
   card_bg_color?: string;
+  card_pattern?: string | null;
   role: string;
   is_muted: boolean;
   is_muted_by_mod: boolean;
@@ -120,6 +131,69 @@ interface ParticipantRow {
   joined_at: number;
   connection_quality: string;
   reported_by: string[];
+}
+
+const JOIN_GRACE_MS = 25_000;
+const LIVEKIT_ABSENT_STALE_MS = 25_000;
+const DEMO_FALLBACK_STALE_MS = 45_000;
+const LIVEKIT_ERROR_FALLBACK_STALE_MS = 90_000;
+const HEARTBEAT_DB_THROTTLE_MS = 7_000;
+
+function encodeParticipantSessionMeta(
+  heartbeatMs: number,
+  joinNonce?: string,
+  tabSessionId?: string
+): string {
+  return `hb:${heartbeatMs}|n:${joinNonce || ""}|t:${tabSessionId || ""}`;
+}
+
+function parseParticipantSessionMeta(
+  cardPattern?: string | null,
+  joinedAt?: number
+): { lastHeartbeat: number; joinNonce: string; tabSessionId: string } {
+  let lastHeartbeat = typeof joinedAt === "number" && joinedAt > 0 ? joinedAt : 0;
+  let joinNonce = "";
+  let tabSessionId = "";
+
+  if (typeof cardPattern === "string" && cardPattern.includes("hb:")) {
+    const parts = cardPattern.split("|");
+    for (const part of parts) {
+      if (part.startsWith("hb:")) {
+        const val = Number(part.slice(3));
+        if (!isNaN(val) && val > 0) lastHeartbeat = val;
+      } else if (part.startsWith("n:")) {
+        joinNonce = part.slice(2);
+      } else if (part.startsWith("t:")) {
+        tabSessionId = part.slice(2);
+      }
+    }
+  }
+  return { lastHeartbeat, joinNonce, tabSessionId };
+}
+
+function getEffectiveLastHeartbeat(junctionId: string, p: ParticipantRow): number {
+  const meta = parseParticipantSessionMeta(p.card_pattern, p.joined_at);
+  const cleanIdent = (p.identity || "").trim().toLowerCase();
+  const cleanId = (p.id || "").trim().toLowerCase();
+  const tabEntry =
+    activeParticipantTabs.get(`${junctionId}:${cleanIdent}`) ||
+    (cleanId ? activeParticipantTabs.get(`${junctionId}:${cleanId}`) : undefined);
+  const joinedAt = typeof p.joined_at === "number" ? p.joined_at : Number(p.joined_at) || 0;
+  return Math.max(meta.lastHeartbeat, tabEntry?.updatedAt || 0, joinedAt);
+}
+
+function isParticipantConnectedInLiveKit(
+  p: Pick<ParticipantRow, "id" | "identity" | "name">,
+  liveKitIdentities: Set<string>
+): boolean {
+  const pIdent = (p.identity || "").toLowerCase().trim();
+  const pId = (p.id || "").toLowerCase().trim();
+  const pName = (p.name || "").toLowerCase().trim();
+  return (
+    (Boolean(pIdent) && liveKitIdentities.has(pIdent)) ||
+    (Boolean(pId) && liveKitIdentities.has(pId)) ||
+    (Boolean(pName) && liveKitIdentities.has(pName))
+  );
 }
 
 interface ParticipantProfile {
@@ -427,9 +501,8 @@ async function fetchJunctionWithParticipants(junctionId: string): Promise<Juncti
     }
   }
 
-  // Only filter platform-banned users.
-  // Never purge active participants synchronously during room fetch!
-  const participants = rawParticipants.filter((p) => {
+  const checkNow = Date.now();
+  const nonBannedParticipants = rawParticipants.filter((p) => {
     if (bannedUsernames.has((p.identity || "").toLowerCase())) {
       supabase.from("junction_participants").delete().eq("id", p.id).then();
       return false;
@@ -437,7 +510,114 @@ async function fetchJunctionWithParticipants(junctionId: string): Promise<Juncti
     return true;
   });
 
+  // Reconcile stale/abandoned participants (e.g. mobile app killed from recent tabs or crashed tab):
+  // Only inspect LiveKit when at least one participant has stopped heartbeating past the grace window.
+  // Never purge a participant who is actively connected in LiveKit or still sending heartbeats.
+  const hasStaleCandidate = nonBannedParticipants.some((p) => {
+    const joinedAt = typeof p.joined_at === "number" ? p.joined_at : Number(p.joined_at) || 0;
+    const lastHb = getEffectiveLastHeartbeat(junctionId, p);
+    return checkNow - joinedAt > JOIN_GRACE_MS && checkNow - lastHb > LIVEKIT_ABSENT_STALE_MS;
+  });
+
+  let participants = nonBannedParticipants;
+  if (hasStaleCandidate) {
+    const realLiveKit = isRealLiveKitConfigured();
+    const liveKitIdentities = realLiveKit ? await getActiveLiveKitParticipants(junctionId) : null;
+    const staleThreshold = realLiveKit
+      ? (liveKitIdentities !== null ? LIVEKIT_ABSENT_STALE_MS : LIVEKIT_ERROR_FALLBACK_STALE_MS)
+      : DEMO_FALLBACK_STALE_MS;
+
+    const purgedRows: ParticipantRow[] = [];
+    participants = nonBannedParticipants.filter((p) => {
+      const joinedAt = typeof p.joined_at === "number" ? p.joined_at : Number(p.joined_at) || 0;
+      const lastHb = getEffectiveLastHeartbeat(junctionId, p);
+      if (checkNow - joinedAt <= JOIN_GRACE_MS || checkNow - lastHb <= staleThreshold) {
+        return true;
+      }
+      if (liveKitIdentities !== null && isParticipantConnectedInLiveKit(p, liveKitIdentities)) {
+        return true;
+      }
+      purgedRows.push(p);
+      return false;
+    });
+
+    if (purgedRows.length > 0) {
+      await purgeGhostParticipantRows(junctionId, purgedRows, jRow as JunctionRow, participants.length === 0);
+    }
+  }
+
   return rowToJunction(jRow as JunctionRow, participants, roleMap, profileMap);
+}
+
+async function broadcastRoomParticipantLeft(junctionId: string, identity: string, id?: string) {
+  try {
+    await supabase.channel(`room_realtime_${junctionId}`).send({
+      type: "broadcast",
+      event: "room_updated",
+      payload: {
+        type: "room_participant_left",
+        payload: { identity, id },
+      },
+    });
+  } catch (err) {
+    console.warn("Failed to broadcast room_participant_left:", err);
+  }
+}
+
+async function finalizeEmptyJunctionIfNeeded(
+  junctionId: string,
+  rowHint?: Pick<JunctionRow, "id" | "is_custom" | "creator_id">
+) {
+  let meta = rowHint;
+  if (!meta) {
+    const { data } = await supabase
+      .from("junctions")
+      .select("id, is_custom, creator_id")
+      .eq("id", junctionId)
+      .maybeSingle();
+    if (data) meta = data as Pick<JunctionRow, "id" | "is_custom" | "creator_id">;
+  }
+  const isPrivate = Boolean(
+    meta?.is_custom ||
+      meta?.creator_id ||
+      (typeof junctionId === "string" && junctionId.startsWith("junc_"))
+  );
+  await supabase
+    .from("junctions")
+    .update({
+      current_count: 0,
+      ...(isPrivate ? {} : { moderator_identity: "", is_locked: false }),
+    })
+    .eq("id", junctionId);
+  waitingGuestsByJunction.delete(junctionId);
+  admittedIdentitiesByJunction.delete(junctionId);
+}
+
+async function purgeGhostParticipantRows(
+  junctionId: string,
+  ghostRows: ParticipantRow[],
+  junctionRowHint?: Pick<JunctionRow, "id" | "is_custom" | "creator_id">,
+  isNowEmptyHint?: boolean
+) {
+  const ghostIds = ghostRows.map((p) => p.id).filter(Boolean);
+  if (ghostIds.length === 0) return;
+
+  for (const p of ghostRows) {
+    const cleanIdent = (p.identity || "").trim().toLowerCase();
+    if (cleanIdent) activeParticipantTabs.delete(`${junctionId}:${cleanIdent}`);
+  }
+
+  await supabase.from("junction_participants").delete().in("id", ghostIds);
+  const newCount = await syncCount(junctionId);
+
+  if (isNowEmptyHint || newCount === 0) {
+    await finalizeEmptyJunctionIfNeeded(junctionId, junctionRowHint);
+  }
+
+  for (const p of ghostRows) {
+    broadcastRoomParticipantLeft(junctionId, p.identity, p.id).catch(() => {});
+  }
+  invalidateJunctionsCache();
 }
 
 // ─── Global Presence Realtime Broadcast ──────────────────────────────────────
@@ -472,7 +652,7 @@ export async function broadcastGlobalPresence(junctionId: string, count: number,
 
 // ─── Sync current_count helper ──────────────────────────────────────────────
 
-async function syncCount(junctionId: string) {
+export async function syncCount(junctionId: string): Promise<number> {
   const { data: currentRows, count } = await supabase
     .from("junction_participants")
     .select("id, identity, name, avatar, color, card_bg_color, role, is_speaking")
@@ -509,19 +689,69 @@ async function syncCount(junctionId: string) {
   }));
 
   broadcastGlobalPresence(junctionId, newCount, totalOnline ?? newCount, participantsList).catch(() => {});
+  return newCount;
 }
+
+export { finalizeEmptyJunctionIfNeeded };
 
 // ─── Touch Heartbeat to Keep Active Participants Fresh ─────────────────────────
 
-export async function touchParticipantHeartbeat(junctionId: string, identity: string) {
-  const clean = (identity || "").trim().toLowerCase();
+export async function touchParticipantHeartbeat(
+  junctionId: string,
+  identity: string,
+  extra?: { identities?: string[]; tabSessionId?: string; joinNonce?: string }
+) {
+  if (!junctionId || !identity) return;
+  const now = Date.now();
+  const clean = identity.trim().toLowerCase();
   const sessionKey = `${junctionId}:${clean}`;
   const existing = activeParticipantTabs.get(sessionKey);
-  if (existing) {
-    existing.updatedAt = Date.now();
-  } else {
-    activeParticipantTabs.set(sessionKey, { tabSessionId: "", updatedAt: Date.now() });
-  }
+
+  const resolvedTabId = extra?.tabSessionId !== undefined ? extra.tabSessionId : (existing?.tabSessionId || "");
+  const resolvedNonce = extra?.joinNonce !== undefined ? extra.joinNonce : (existing?.joinNonce || "");
+  const shouldWriteDb = !existing || now - existing.lastDbWriteAt >= HEARTBEAT_DB_THROTTLE_MS;
+
+  activeParticipantTabs.set(sessionKey, {
+    tabSessionId: resolvedTabId,
+    joinNonce: resolvedNonce,
+    updatedAt: now,
+    lastDbWriteAt: shouldWriteDb ? now : (existing?.lastDbWriteAt || now),
+  });
+
+  if (!shouldWriteDb) return;
+
+  try {
+    const candidates = Array.from(
+      new Set([identity.trim(), ...(extra?.identities || []).map((s) => s.trim())].filter(Boolean))
+    );
+    if (candidates.length === 0) return;
+
+    const { data: rows } = await supabase
+      .from("junction_participants")
+      .select("id, identity, card_pattern")
+      .eq("junction_id", junctionId);
+
+    const cleanCandidates = new Set(candidates.map((c) => c.toLowerCase()));
+    const matchingRows = (rows || []).filter((r: any) => {
+      const rIdent = (r.identity || "").trim().toLowerCase();
+      const rId = (r.id || "").trim().toLowerCase();
+      return cleanCandidates.has(rIdent) || cleanCandidates.has(rId);
+    });
+
+    for (const row of matchingRows as any[]) {
+      const parsed = parseParticipantSessionMeta(row.card_pattern);
+      const nextNonce = resolvedNonce || parsed.joinNonce;
+      const nextTabId = resolvedTabId || parsed.tabSessionId;
+      // Ignore stale heartbeat if DB already has a newer joinNonce
+      if (resolvedNonce && parsed.joinNonce && parsed.joinNonce !== resolvedNonce) {
+        continue;
+      }
+      await supabase
+        .from("junction_participants")
+        .update({ card_pattern: encodeParticipantSessionMeta(now, nextNonce, nextTabId) })
+        .eq("id", row.id);
+    }
+  } catch {}
 }
 
 // ─── Fast In-Memory Cache for Lobby ──────────────────────────────────────────
@@ -692,6 +922,83 @@ export async function getAllJunctions(): Promise<Junction[]> {
     participantsByJunction[p.junction_id].push(p);
   }
 
+  // Reconcile stale participants across junctions (e.g. mobile app killed from recent tabs):
+  // Only query LiveKit for junctions that actually have a participant whose heartbeat is stale.
+  const staleJunctionIds = Object.keys(participantsByJunction).filter((jId) =>
+    participantsByJunction[jId].some((p) => {
+      const joinedAt = typeof p.joined_at === "number" ? p.joined_at : Number(p.joined_at) || 0;
+      const lastHb = getEffectiveLastHeartbeat(jId, p);
+      return now - joinedAt > JOIN_GRACE_MS && now - lastHb > LIVEKIT_ABSENT_STALE_MS;
+    })
+  );
+
+  if (staleJunctionIds.length > 0) {
+    const realLiveKit = isRealLiveKitConfigured();
+    const activeRooms = realLiveKit ? await getActiveLiveKitRooms() : null;
+    const roomParticipantsMap = new Map<string, Set<string> | null>();
+
+    if (realLiveKit && activeRooms !== null) {
+      const nonEmptyStaleJunctions = staleJunctionIds.filter((jId) => (activeRooms.get(jId) ?? 0) > 0);
+      if (nonEmptyStaleJunctions.length > 0) {
+        await Promise.all(
+          nonEmptyStaleJunctions.map(async (jId) => {
+            roomParticipantsMap.set(jId, await getActiveLiveKitParticipants(jId));
+          })
+        );
+      }
+    }
+
+    const rowMapByJunction = new Map(activeJRows.map((r) => [r.id, r]));
+
+    for (const jId of staleJunctionIds) {
+      const list = participantsByJunction[jId] || [];
+      let lkIdentities: Set<string> | null = null;
+      let lkConfirmedEmpty = false;
+      let staleThreshold = DEMO_FALLBACK_STALE_MS;
+
+      if (realLiveKit) {
+        if (activeRooms === null) {
+          staleThreshold = LIVEKIT_ERROR_FALLBACK_STALE_MS;
+        } else if ((activeRooms.get(jId) ?? 0) === 0) {
+          lkConfirmedEmpty = true;
+          staleThreshold = LIVEKIT_ABSENT_STALE_MS;
+        } else {
+          lkIdentities = roomParticipantsMap.get(jId) ?? null;
+          staleThreshold = lkIdentities !== null ? LIVEKIT_ABSENT_STALE_MS : LIVEKIT_ERROR_FALLBACK_STALE_MS;
+        }
+      }
+
+      const ghosts: ParticipantRow[] = [];
+      const alive: ParticipantRow[] = [];
+      for (const p of list) {
+        const joinedAt = typeof p.joined_at === "number" ? p.joined_at : Number(p.joined_at) || 0;
+        const lastHb = getEffectiveLastHeartbeat(jId, p);
+        if (now - joinedAt <= JOIN_GRACE_MS || now - lastHb <= staleThreshold) {
+          alive.push(p);
+          continue;
+        }
+        if (lkConfirmedEmpty) {
+          ghosts.push(p);
+          continue;
+        }
+        if (lkIdentities !== null) {
+          if (isParticipantConnectedInLiveKit(p, lkIdentities)) {
+            alive.push(p);
+          } else {
+            ghosts.push(p);
+          }
+          continue;
+        }
+        ghosts.push(p);
+      }
+
+      if (ghosts.length > 0) {
+        participantsByJunction[jId] = alive;
+        await purgeGhostParticipantRows(jId, ghosts, rowMapByJunction.get(jId), alive.length === 0);
+      }
+    }
+  }
+
   const result = activeJRows
     .map((row) =>
       rowToJunction(row, participantsByJunction[row.id] || [], roleMap, profileMap)
@@ -809,21 +1116,28 @@ export async function checkPlatformSuspension(identity?: string, id?: string): P
   return false;
 }
 
-// Active participant tab tracker: `${junctionId}:${cleanParticipantIdentity}` -> { tabSessionId, updatedAt }
-const activeParticipantTabs = new Map<string, { tabSessionId: string; updatedAt: number }>();
+// Active participant tab tracker: `${junctionId}:${cleanParticipantIdentity}` -> { tabSessionId, joinNonce, updatedAt, lastDbWriteAt }
+const activeParticipantTabs = new Map<
+  string,
+  { tabSessionId: string; joinNonce: string; updatedAt: number; lastDbWriteAt: number }
+>();
 
 export async function addParticipantToJunction(
   junctionId: string,
   participant: Omit<JunctionParticipant, "joinedAt">,
   tabSessionId?: string,
-  options?: { replaceGuestIds?: string[] }
+  options?: { replaceGuestIds?: string[]; joinNonce?: string }
 ): Promise<{ success: boolean; error?: string; isLocked?: boolean; junction?: Junction }> {
   const cleanParticipantIdentity = (participant.identity || "").trim().toLowerCase();
+  const joinNow = Date.now();
+  const joinNonce = options?.joinNonce || "";
 
-  if (tabSessionId) {
+  if (tabSessionId || joinNonce) {
     activeParticipantTabs.set(`${junctionId}:${cleanParticipantIdentity}`, {
-      tabSessionId,
-      updatedAt: Date.now(),
+      tabSessionId: tabSessionId || "",
+      joinNonce,
+      updatedAt: joinNow,
+      lastDbWriteAt: joinNow,
     });
   }
 
@@ -959,32 +1273,44 @@ export async function addParticipantToJunction(
   const joinedAtTime = existing?.joinedAt || Date.now();
   const newCount = isAlreadyPresent ? junction.participants.length : junction.participants.length + 1;
 
+  const sessionMeta = encodeParticipantSessionMeta(joinNow, joinNonce, tabSessionId);
+  const upsertRow: Record<string, any> = {
+    id: participantId,
+    junction_id: junctionId,
+    identity: participant.identity,
+    name: participant.name,
+    avatar: resolvedAvatar,
+    color: encodedColor,
+    card_bg_color: finalBgColor,
+    card_pattern: sessionMeta,
+    role: newRole,
+    is_muted: newMuted,
+    is_muted_by_mod: shouldKeepModMute,
+    is_speaking: false,
+    joined_at: joinedAtTime,
+    connection_quality: participant.connectionQuality || "excellent",
+  };
+
   // Execute database writes concurrently: upsert participant, remove duplicate records from other rooms
-  const [upsertRes] = await Promise.all([
-    supabase.from("junction_participants").upsert(
-      {
-        id: participantId,
-        junction_id: junctionId,
-        identity: participant.identity,
-        name: participant.name,
-        avatar: resolvedAvatar,
-        color: encodedColor,
-        card_bg_color: finalBgColor,
-        role: newRole,
-        is_muted: newMuted,
-        is_muted_by_mod: shouldKeepModMute,
-        is_speaking: false,
-        joined_at: joinedAtTime,
-        connection_quality: participant.connectionQuality || "excellent",
-      },
-      { onConflict: "junction_id,identity" }
-    ),
+  let [upsertRes] = await Promise.all([
+    supabase.from("junction_participants").upsert(upsertRow, { onConflict: "junction_id,identity" }),
     supabase
       .from("junction_participants")
       .delete()
       .eq("identity", participant.identity)
       .neq("junction_id", junctionId),
   ]);
+
+  if (
+    upsertRes.error &&
+    (upsertRes.error.message?.includes("card_pattern") ||
+      (upsertRes.error as any).details?.includes("card_pattern"))
+  ) {
+    delete upsertRow.card_pattern;
+    upsertRes = await supabase
+      .from("junction_participants")
+      .upsert(upsertRow, { onConflict: "junction_id,identity" });
+  }
 
   if (upsertRes.error) {
     console.error("Failed to upsert participant:", upsertRes.error);
@@ -1064,7 +1390,15 @@ export async function addParticipantToJunction(
 export async function removeParticipantFromJunction(
   junctionId: string,
   identity: string,
-  extra?: { identities?: string[]; name?: string; participantId?: string; userId?: string; tabSessionId?: string }
+  extra?: {
+    identities?: string[];
+    name?: string;
+    participantId?: string;
+    userId?: string;
+    tabSessionId?: string;
+    joinNonce?: string;
+    source?: string;
+  }
 ) {
   invalidateJunctionsCache();
 
@@ -1072,16 +1406,17 @@ export async function removeParticipantFromJunction(
   const sessionKey = `${junctionId}:${cleanId}`;
   const activeSession = activeParticipantTabs.get(sessionKey);
 
-  // If a tabSessionId was provided, verify it is still the active tab for this user.
-  // If an older tab's close beacon arrived after a newer tab has joined, ignore the stale leave request!
-  if (activeSession && extra?.tabSessionId && activeSession.tabSessionId !== extra.tabSessionId) {
-    console.log(`[Store] Stale leave beacon ignored for @${cleanId} (active: ${activeSession.tabSessionId}, stale: ${extra.tabSessionId})`);
-    return;
-  }
-
-  // Active tab or intentional leave, clear tracking
-  if (activeSession && (!extra?.tabSessionId || activeSession.tabSessionId === extra.tabSessionId)) {
-    activeParticipantTabs.delete(sessionKey);
+  // If a tabSessionId or joinNonce was provided, verify it still belongs to the active session.
+  // An older tab's close beacon or a pre-reload unload beacon arriving after a fresh join must be ignored!
+  if (activeSession) {
+    if (extra?.tabSessionId && activeSession.tabSessionId && activeSession.tabSessionId !== extra.tabSessionId) {
+      console.log(`[Store] Stale tab leave beacon ignored for @${cleanId} (active: ${activeSession.tabSessionId}, stale: ${extra.tabSessionId})`);
+      return;
+    }
+    if (extra?.joinNonce && activeSession.joinNonce && activeSession.joinNonce !== extra.joinNonce) {
+      console.log(`[Store] Stale reload leave beacon ignored for @${cleanId} (active: ${activeSession.joinNonce}, stale: ${extra.joinNonce})`);
+      return;
+    }
   }
 
   const targetSet = new Set<string>();
@@ -1093,29 +1428,76 @@ export async function removeParticipantFromJunction(
   }
 
   // 1. Fetch current participants of this junction to find matches by unique identity or id
-  const { data: currentParticipants } = await supabase
+  let { data: currentParticipants, error: fetchErr } = await supabase
     .from("junction_participants")
-    .select("id, identity, name")
+    .select("id, identity, name, card_pattern")
     .eq("junction_id", junctionId);
 
-  const matchedIds = (currentParticipants || [])
-    .filter((p) => {
-      const pIdent = (p.identity || "").toLowerCase().trim();
-      const pId = (p.id || "").toLowerCase().trim();
-      return Array.from(targetSet).some((t) => {
-        const tLower = t.toLowerCase().trim();
-        return pIdent === tLower || pId === tLower;
-      });
-    })
-    .map((p) => p.id);
+  if (
+    fetchErr &&
+    (fetchErr.message?.includes("card_pattern") ||
+      (fetchErr as any).details?.includes("card_pattern"))
+  ) {
+    const retry = await supabase
+      .from("junction_participants")
+      .select("id, identity, name")
+      .eq("junction_id", junctionId);
+    currentParticipants = retry.data as any;
+    fetchErr = retry.error;
+  }
 
-  if (matchedIds.length > 0) {
+  let matchedRows = (currentParticipants || []).filter((p: any) => {
+    const pIdent = (p.identity || "").toLowerCase().trim();
+    const pId = (p.id || "").toLowerCase().trim();
+    const isMatch = Array.from(targetSet).some((t) => {
+      const tLower = t.toLowerCase().trim();
+      return pIdent === tLower || pId === tLower;
+    });
+    if (!isMatch) return false;
+
+    const meta = parseParticipantSessionMeta(p.card_pattern);
+    if (extra?.tabSessionId && meta.tabSessionId && meta.tabSessionId !== extra.tabSessionId) {
+      return false;
+    }
+    if (extra?.joinNonce && meta.joinNonce && meta.joinNonce !== extra.joinNonce) {
+      return false;
+    }
+    return true;
+  });
+
+  // For peer-assisted eviction or LiveKit webhooks, verify LiveKit doesn't still have the participant connected
+  // (protects against DUPLICATE_IDENTITY tab-takeover races where the old tab's disconnect arrives after new tab joined).
+  if (
+    matchedRows.length > 0 &&
+    (extra?.source === "peer_eviction" || extra?.source === "livekit_webhook") &&
+    isRealLiveKitConfigured()
+  ) {
+    const lkIdentities = await getActiveLiveKitParticipants(junctionId);
+    if (lkIdentities !== null) {
+      matchedRows = matchedRows.filter((p: any) => !isParticipantConnectedInLiveKit(p, lkIdentities));
+      if (matchedRows.length === 0) {
+        return;
+      }
+    }
+  }
+
+  // Clear in-memory tab tracker for deleted rows
+  if (matchedRows.length > 0) {
+    for (const p of matchedRows as any[]) {
+      const pIdent = (p.identity || "").trim().toLowerCase();
+      if (pIdent) activeParticipantTabs.delete(`${junctionId}:${pIdent}`);
+    }
+    if (activeSession) {
+      activeParticipantTabs.delete(sessionKey);
+    }
+
+    const matchedIds = matchedRows.map((p: any) => p.id);
     await supabase
       .from("junction_participants")
       .delete()
       .in("id", matchedIds);
-  } else {
-    // 2. Direct fallback delete strictly within this junctionId
+  } else if (fetchErr && !extra?.tabSessionId && !extra?.joinNonce) {
+    // Direct fallback delete only if select failed and no session guard is present
     const candidates = Array.from(targetSet).filter(Boolean);
     if (candidates.length > 0) {
       await Promise.allSettled(
@@ -1128,29 +1510,19 @@ export async function removeParticipantFromJunction(
         )
       );
     }
+  } else if (matchedRows.length === 0 && !fetchErr) {
+    // Nothing matched (either already removed or stale beacon for a newer session)
+    return;
   }
 
-  await syncCount(junctionId);
+  const newCount = await syncCount(junctionId);
 
-  // Clear moderator_identity and auto-unlock ONLY if public station is empty.
-  // For private rooms created by users, preserve creator's locked room state so
-  // if creator locks and exits, their room remains safely locked and found by creator / Super Admin!
-  const junction = await fetchJunctionWithParticipants(junctionId);
-  if (junction && junction.participants.length === 0) {
-    const isPrivate = Boolean(
-      junction.isCustom ||
-      junction.creatorId ||
-      (typeof junction.id === "string" && junction.id.startsWith("junc_"))
-    );
-    await supabase
-      .from("junctions")
-      .update({
-        current_count: 0,
-        ...(isPrivate ? {} : { moderator_identity: "", is_locked: false }),
-      })
-      .eq("id", junctionId);
-    waitingGuestsByJunction.delete(junctionId);
-    admittedIdentitiesByJunction.delete(junctionId);
+  if (newCount === 0) {
+    await finalizeEmptyJunctionIfNeeded(junctionId);
+  }
+
+  for (const p of matchedRows as any[]) {
+    broadcastRoomParticipantLeft(junctionId, p.identity, p.id).catch(() => {});
   }
 
   invalidateJunctionsCache();
