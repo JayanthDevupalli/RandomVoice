@@ -73,7 +73,7 @@ export const FloatingReactionOverlay = memo(function FloatingReactionOverlay({
   return (
     <div
       aria-hidden="true"
-      className="pointer-events-none fixed inset-0 z-40 overflow-hidden select-none [contain:strict]"
+      className="pointer-events-none fixed inset-0 z-[45] overflow-hidden select-none [contain:strict]"
     >
       {reactions.map((r) => (
         <FloatingReactionItem key={r.id} reaction={r} />
