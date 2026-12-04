@@ -129,7 +129,7 @@ export function ProfileHeroCard({
     <div className="bg-[#12131A]/95 border border-white/10 rounded-3xl shadow-2xl backdrop-blur-xl overflow-hidden relative group">
       {/* Gradient-Compatible Cover Banner Accent */}
       <div
-        className="h-28 sm:h-32 w-full relative transition-all duration-500 border-b border-white/10 overflow-hidden"
+        className="h-20 sm:h-32 w-full relative transition-all duration-500 border-b border-white/10 overflow-hidden"
         style={{ background: cardBg }}
       >
         <div className="absolute inset-0 bg-gradient-to-b from-black/15 via-black/15 to-[#12131A]" />
@@ -153,7 +153,7 @@ export function ProfileHeroCard({
       </div>
 
       {/* Profile Details Container */}
-      <div className="px-5 sm:px-6 pb-6 relative flex flex-col items-center text-center -mt-14">
+      <div className="px-4 sm:px-6 pb-5 sm:pb-6 relative flex flex-col items-center text-center -mt-11 sm:-mt-14">
         {/* Blocked by viewer banner */}
         {isBlockedByMe && (
           <div className="w-full mb-3 px-3.5 py-2 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-300 text-xs font-semibold flex items-center justify-center gap-2 animate-in fade-in">
@@ -167,7 +167,7 @@ export function ProfileHeroCard({
           <div className="relative">
             <div
               onClick={() => isOwner && onOpenAvatarModal()}
-              className={`w-24 h-24 sm:w-28 sm:h-28 rounded-full overflow-hidden border-4 border-[#12131A] shadow-2xl bg-indigo-900/40 flex items-center justify-center relative ${
+              className={`w-20 h-20 sm:w-28 sm:h-28 rounded-full overflow-hidden border-4 border-[#12131A] shadow-2xl bg-indigo-900/40 flex items-center justify-center relative ${
                 isOwner ? "cursor-pointer group/avatar" : ""
               }`}
               title={isOwner ? "Click to customize avatar" : undefined}
@@ -222,7 +222,7 @@ export function ProfileHeroCard({
               type="button"
               onClick={onOpenAvatarModal}
               disabled={isUploadingAvatar}
-              className="mt-2 text-[11px] font-semibold text-indigo-400 hover:text-indigo-300 transition-colors flex items-center gap-1 cursor-pointer"
+              className="hidden sm:flex mt-2 text-[11px] font-semibold text-indigo-400 hover:text-indigo-300 transition-colors items-center gap-1 cursor-pointer"
             >
               <Camera size={12} />
               <span>Change Photo or Icon</span>

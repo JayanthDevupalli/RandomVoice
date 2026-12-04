@@ -35,7 +35,7 @@ interface ProfileOverviewTabProps {
   showOnline: boolean;
   onToggleShowOnline: (val: boolean) => Promise<void> | void;
   onSaveVoiceIdentity: (updates: { interests: string[]; vibeStatus: string }) => Promise<boolean>;
-  onSwitchTab: (tab: "profile" | "theme" | "security") => void;
+  onSwitchTab: (tab: "profile" | "playlists" | "theme" | "security") => void;
   onLogout: () => void;
   onOpenDeleteModal: () => void;
 }

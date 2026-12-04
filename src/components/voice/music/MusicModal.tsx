@@ -3,6 +3,7 @@
 import React, { useState, useMemo, useEffect, useRef, useCallback } from "react";
 import { createPortal } from "react-dom";
 import { motion, AnimatePresence } from "framer-motion";
+import Link from "next/link";
 import {
   X,
   Headphones,
@@ -20,9 +21,20 @@ import {
   Check,
   Square,
   Clock,
+  BookmarkPlus,
+  Shuffle,
+  FolderHeart,
+  ChevronRight,
 } from "lucide-react";
-import { MusicTrack, RoomMusicState, QueuedTrack, extractYouTubeId } from "@/lib/music-types";
+import {
+  MusicTrack,
+  RoomMusicState,
+  QueuedTrack,
+  UserPlaylist,
+  extractYouTubeId,
+} from "@/lib/music-types";
 import { JunctionParticipant } from "@/lib/types";
+import { PlaylistCoverCollage } from "./PlaylistCoverCollage";
 
 export interface MusicModalProps {
   isOpen: boolean;
@@ -40,7 +52,13 @@ export interface MusicModalProps {
   onAddToQueue: (track: MusicTrack) => void;
   onRemoveFromQueue: (queueId: string) => void;
   onPlayQueuedTrack: (queueId: string) => void;
-  initialTab?: "youtube" | "queue" | "pass_dj";
+  initialTab?: "playlists" | "youtube" | "queue" | "pass_dj";
+  isRegistered?: boolean;
+  playlists?: UserPlaylist[];
+  isLoadingPlaylists?: boolean;
+  onPlayPlaylist?: (playlist: UserPlaylist, shuffle?: boolean) => void;
+  onQueuePlaylist?: (playlist: UserPlaylist, shuffle?: boolean) => void;
+  onSaveTrack?: (track: MusicTrack) => void;
 }
 
 const QUICK_SEARCH_TAGS = [
@@ -69,8 +87,16 @@ export function MusicModal({
   onRemoveFromQueue,
   onPlayQueuedTrack,
   initialTab = "youtube",
+  isRegistered = false,
+  playlists = [],
+  isLoadingPlaylists = false,
+  onPlayPlaylist,
+  onQueuePlaylist,
+  onSaveTrack,
 }: MusicModalProps) {
-  const [activeTab, setActiveTab] = useState<"youtube" | "queue" | "pass_dj">(initialTab);
+  const [activeTab, setActiveTab] = useState<"playlists" | "youtube" | "queue" | "pass_dj">(initialTab);
+  const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
+  const [playlistFilter, setPlaylistFilter] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
   const [customTitle, setCustomTitle] = useState("");
   const [searchResults, setSearchResults] = useState<MusicTrack[]>([]);
@@ -84,8 +110,25 @@ export function MusicModal({
   useEffect(() => {
     if (isOpen && initialTab) {
       setActiveTab(initialTab);
+      setSelectedPlaylistId(null);
+      setPlaylistFilter("");
     }
   }, [isOpen, initialTab]);
+
+  const selectedPlaylist = useMemo(
+    () => playlists.find((p) => p.id === selectedPlaylistId) || null,
+    [playlists, selectedPlaylistId]
+  );
+
+  const filteredPlaylists = useMemo(() => {
+    const q = playlistFilter.trim().toLowerCase();
+    if (!q) return playlists;
+    return playlists.filter(
+      (pl) =>
+        pl.name.toLowerCase().includes(q) ||
+        pl.tracks.some((t) => t.title.toLowerCase().includes(q))
+    );
+  }, [playlists, playlistFilter]);
 
   useEffect(() => {
     return () => {
@@ -297,7 +340,7 @@ export function MusicModal({
           exit={{ opacity: 0, y: 40, scale: 0.98 }}
           transition={{ duration: 0.2, ease: "easeOut" }}
           onClick={(e) => e.stopPropagation()}
-          className="relative w-full sm:max-w-xl bg-[#0E1017] border border-white/10 rounded-t-[2rem] sm:rounded-3xl shadow-[0_20px_60px_rgba(0,0,0,0.85)] overflow-hidden flex flex-col max-h-[90vh] pb-3 sm:pb-0"
+          className="relative w-full sm:max-w-xl bg-[#0E1017] border border-white/10 rounded-t-[2rem] sm:rounded-3xl shadow-[0_20px_60px_rgba(0,0,0,0.85)] overflow-hidden flex flex-col max-h-[88dvh] pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:pb-0"
         >
           {/* Mobile Drag Indicator */}
           <div className="sm:hidden w-12 h-1 rounded-full bg-white/20 mx-auto mt-2.5 mb-1" />
@@ -336,23 +379,29 @@ export function MusicModal({
           )}
 
           {/* DJ Status Banner */}
-          <div className="px-4 sm:px-5 py-2.5 bg-indigo-950/20 border-b border-indigo-500/20 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
+          <div className="px-3.5 sm:px-5 py-2.5 bg-indigo-950/25 border-b border-indigo-500/20 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0 flex-1">
               <span className="text-sm shrink-0">🎧</span>
-              <div className="text-xs truncate">
+              <div className="text-xs min-w-0">
                 {isDJFree ? (
-                  <span className="text-emerald-400 font-medium flex items-center gap-1.5">
+                  <span className="text-emerald-400 font-medium flex items-center gap-1.5 min-w-0">
                     <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
-                    DJ is free — anyone can play or queue music
+                    <span className="sm:hidden truncate">DJ is open — tap to play</span>
+                    <span className="hidden sm:inline truncate">
+                      DJ is free — anyone can play or queue music
+                    </span>
                   </span>
                 ) : isDJ ? (
                   <span className="text-indigo-300 font-semibold flex items-center gap-1.5">
                     <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
-                    You are the DJ 🎧
+                    <span>You are the DJ</span>
                   </span>
                 ) : (
-                  <span className="text-slate-300 flex items-center gap-1.5">
-                    DJ: <strong className="text-white font-semibold">{musicState.auxHolderName || "Room"}</strong>
+                  <span className="text-slate-300 flex items-center gap-1.5 min-w-0">
+                    <span className="shrink-0">DJ:</span>
+                    <strong className="text-white font-semibold truncate">
+                      {musicState.auxHolderName || "Room"}
+                    </strong>
                   </span>
                 )}
               </div>
@@ -420,36 +469,65 @@ export function MusicModal({
             </div>
           </div>
 
-          {/* Segmented Tabs (Search & Add | Queue) */}
-          <div className="flex items-center justify-between p-1 bg-white/[0.02] border-b border-white/5 px-4 sm:px-5">
-            <div className="flex items-center gap-1 sm:gap-1.5 flex-wrap">
+          {/* Segmented Tabs (My Playlists | Search & Add | Queue) */}
+          <div className="p-2 bg-white/[0.02] border-b border-white/5 px-3 sm:px-5">
+            <div className="grid grid-cols-3 gap-1.5 bg-black/30 p-1 rounded-2xl border border-white/5">
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab("playlists");
+                  setSelectedPlaylistId(null);
+                }}
+                className={`min-h-[38px] py-1.5 px-2 sm:px-3 text-[11px] sm:text-xs font-semibold rounded-xl transition-all flex items-center justify-center gap-1 sm:gap-1.5 cursor-pointer min-w-0 ${
+                  activeTab === "playlists"
+                    ? "bg-indigo-600 text-white shadow-sm"
+                    : "text-slate-400 hover:text-slate-200 hover:bg-white/[0.04]"
+                }`}
+              >
+                <FolderHeart size={13} className="shrink-0" />
+                <span className="sm:hidden truncate">Playlists</span>
+                <span className="hidden sm:inline truncate">My Playlists</span>
+                {isRegistered && playlists.length > 0 && (
+                  <span
+                    className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold shrink-0 ${
+                      activeTab === "playlists"
+                        ? "bg-white text-indigo-700"
+                        : "bg-white/10 text-slate-300"
+                    }`}
+                  >
+                    {playlists.length}
+                  </span>
+                )}
+              </button>
+
               <button
                 type="button"
                 onClick={() => setActiveTab("youtube")}
-                className={`py-1.5 px-3 text-xs font-semibold rounded-xl transition-all flex items-center gap-1.5 cursor-pointer shrink-0 ${
+                className={`min-h-[38px] py-1.5 px-2 sm:px-3 text-[11px] sm:text-xs font-semibold rounded-xl transition-all flex items-center justify-center gap-1 sm:gap-1.5 cursor-pointer min-w-0 ${
                   activeTab === "youtube"
                     ? "bg-indigo-600 text-white shadow-sm"
-                    : "text-slate-400 hover:text-slate-200"
+                    : "text-slate-400 hover:text-slate-200 hover:bg-white/[0.04]"
                 }`}
               >
-                <Search size={13} />
-                <span>Search & Add</span>
+                <Search size={13} className="shrink-0" />
+                <span className="sm:hidden truncate">Search</span>
+                <span className="hidden sm:inline truncate">Search & Add</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setActiveTab("queue")}
-                className={`py-1.5 px-3 text-xs font-semibold rounded-xl transition-all flex items-center gap-1.5 cursor-pointer shrink-0 relative ${
+                className={`min-h-[38px] py-1.5 px-2 sm:px-3 text-[11px] sm:text-xs font-semibold rounded-xl transition-all flex items-center justify-center gap-1 sm:gap-1.5 cursor-pointer min-w-0 ${
                   activeTab === "queue"
                     ? "bg-indigo-600 text-white shadow-sm"
-                    : "text-slate-400 hover:text-slate-200"
+                    : "text-slate-400 hover:text-slate-200 hover:bg-white/[0.04]"
                 }`}
               >
-                <ListMusic size={13} />
-                <span>Queue</span>
+                <ListMusic size={13} className="shrink-0" />
+                <span className="truncate">Queue</span>
                 {queue.length > 0 && (
                   <span
-                    className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold ${
+                    className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold shrink-0 ${
                       activeTab === "queue"
                         ? "bg-white text-indigo-700"
                         : "bg-indigo-500/30 text-indigo-300"
@@ -460,24 +538,371 @@ export function MusicModal({
                 )}
               </button>
             </div>
-
-            {/* Listener personal queue indicator */}
-            {!isDJ && (
-              <span
-                className={`text-[10px] font-medium px-2 py-0.5 rounded-md border shrink-0 ${
-                  userQueuedCount >= 2
-                    ? "bg-amber-500/15 border-amber-500/30 text-amber-300"
-                    : "bg-white/5 border-white/10 text-slate-400"
-                }`}
-                title="Non-DJ listeners can keep up to 2 songs in the queue"
-              >
-                Queue: <strong className="text-white">{userQueuedCount}/2</strong>
-              </span>
-            )}
           </div>
 
           {/* Tab Content */}
           <div className="p-4 sm:p-5 overflow-y-auto space-y-3 min-h-[280px]">
+            {/* 0. My Playlists Tab */}
+            {activeTab === "playlists" && (
+              <div className="space-y-3 animate-in fade-in duration-150">
+                {!isRegistered ? (
+                  <div className="py-8 px-4 text-center rounded-2xl bg-white/[0.02] border border-white/10 space-y-3">
+                    <div className="w-12 h-12 rounded-2xl bg-indigo-500/15 border border-indigo-500/30 text-indigo-400 flex items-center justify-center mx-auto">
+                      <FolderHeart size={22} />
+                    </div>
+                    <div className="space-y-1">
+                      <h4 className="text-sm font-bold text-white">Save & Play Personal Playlists</h4>
+                      <p className="text-[11px] text-slate-400 max-w-xs mx-auto leading-relaxed">
+                        Sign in with a registered account to build playlists on your profile and launch them in 1 tap inside any Voice Room.
+                      </p>
+                    </div>
+                    <div className="flex items-center justify-center gap-2">
+                      <Link
+                        href="/login"
+                        onClick={onClose}
+                        className="min-h-[40px] px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold inline-flex items-center gap-1.5 transition-all"
+                      >
+                        <Sparkles size={13} />
+                        <span>Register / Sign In</span>
+                      </Link>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab("youtube")}
+                        className="min-h-[40px] px-3.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 text-xs font-semibold cursor-pointer"
+                      >
+                        Search Songs
+                      </button>
+                    </div>
+                  </div>
+                ) : isLoadingPlaylists ? (
+                  <div className="space-y-2.5 py-2">
+                    {[1, 2, 3].map((i) => (
+                      <div
+                        key={i}
+                        className="p-3 rounded-2xl bg-white/[0.03] border border-white/5 flex items-center gap-3 animate-pulse"
+                      >
+                        <div className="w-12 h-12 rounded-xl bg-white/10 shrink-0" />
+                        <div className="flex-1 space-y-1.5">
+                          <div className="h-3 bg-white/10 rounded w-1/2" />
+                          <div className="h-2.5 bg-white/5 rounded w-1/3" />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : selectedPlaylist ? (
+                  /* Playlist Track Drill-Down */
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/5">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedPlaylistId(null)}
+                          className="w-8 h-8 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white flex items-center justify-center cursor-pointer shrink-0"
+                          title="Back to playlists"
+                        >
+                          <ArrowLeft size={14} />
+                        </button>
+                        <div className="min-w-0">
+                          <h4 className="text-xs sm:text-sm font-bold text-white truncate">
+                            {selectedPlaylist.name}
+                          </h4>
+                          <p className="text-[10px] text-slate-400">
+                            {selectedPlaylist.tracks.length}{" "}
+                            {selectedPlaylist.tracks.length === 1 ? "song" : "songs"}
+                          </p>
+                        </div>
+                      </div>
+
+                      {selectedPlaylist.tracks.length > 0 && (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {(isDJ || isDJFree) && onPlayPlaylist && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onPlayPlaylist(selectedPlaylist, false);
+                                  onClose();
+                                }}
+                                className="min-h-[34px] px-2.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer active:scale-95"
+                                title="Play track 1 and queue the rest"
+                              >
+                                <Play size={12} />
+                                <span>Play All</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onPlayPlaylist(selectedPlaylist, true);
+                                  onClose();
+                                }}
+                                className="min-h-[34px] px-2.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/10 text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer active:scale-95"
+                                title="Shuffle & Play All"
+                              >
+                                <Shuffle size={12} />
+                                <span className="hidden xs:inline">Shuffle</span>
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {selectedPlaylist.tracks.length === 0 ? (
+                      <div className="py-8 text-center rounded-2xl bg-white/[0.02] border border-white/5 space-y-2.5">
+                        <Disc3 size={22} className="mx-auto text-slate-500" />
+                        <p className="text-xs text-slate-300 font-semibold">
+                          This playlist is empty
+                        </p>
+                        <div className="flex items-center justify-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setActiveTab("youtube")}
+                            className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
+                          >
+                            Search & Save Songs
+                          </button>
+                          <Link
+                            href="/profile/me?tab=playlists"
+                            target="_blank"
+                            className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 text-xs font-semibold"
+                          >
+                            Edit on Profile
+                          </Link>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5 max-h-[45dvh] sm:max-h-[340px] overflow-y-auto pr-0.5">
+                        {selectedPlaylist.tracks.map((track) => {
+                          const canPlayNow = isDJ || isDJFree;
+                          return (
+                            <div
+                              key={track.trackId}
+                              onClick={() => {
+                                if (canPlayNow) handlePlayTrack(track);
+                              }}
+                              className={`p-2 rounded-2xl bg-white/[0.03] hover:bg-white/[0.07] border border-white/10 flex items-center justify-between gap-2.5 transition-all group ${
+                                canPlayNow ? "cursor-pointer active:scale-[0.99]" : ""
+                              }`}
+                            >
+                              <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                                <div className="relative w-11 h-11 rounded-xl overflow-hidden bg-black shrink-0 border border-white/10">
+                                  <img
+                                    src={track.thumbnail}
+                                    alt={track.title}
+                                    className="w-full h-full object-cover"
+                                  />
+                                  {canPlayNow && (
+                                    <div className="absolute inset-0 bg-black/30 flex items-center justify-center opacity-85 group-hover:opacity-100 transition-opacity">
+                                      <Play size={14} className="text-white fill-white drop-shadow" />
+                                    </div>
+                                  )}
+                                </div>
+                                <div className="min-w-0 flex-1">
+                                  <h5 className="text-xs font-semibold text-white line-clamp-1 leading-snug group-hover:text-indigo-300 transition-colors">
+                                    {track.title}
+                                  </h5>
+                                  <p className="text-[10px] text-slate-400 truncate mt-0.5">
+                                    {track.artist || "YouTube Track"}
+                                    {track.durationFormatted ? ` • ${track.durationFormatted}` : ""}
+                                  </p>
+                                </div>
+                              </div>
+
+                              <div
+                                className="flex items-center gap-1.5 shrink-0"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                {canPlayNow && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handlePlayTrack(track)}
+                                    className="w-8 h-8 sm:w-auto sm:h-8 sm:px-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-[11px] transition-all flex items-center justify-center gap-1 active:scale-95 cursor-pointer shadow-sm"
+                                    title="Play Now"
+                                  >
+                                    <Play size={12} className="fill-current" />
+                                    <span className="hidden sm:inline">Play</span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => handleQueueTrack(track)}
+                                  disabled={isQueueLimitReached}
+                                  className={`w-8 h-8 sm:w-auto sm:h-8 sm:px-2.5 rounded-xl border text-[11px] font-semibold transition-all flex items-center justify-center gap-1 active:scale-95 cursor-pointer ${
+                                    isQueueLimitReached
+                                      ? "bg-white/5 text-slate-500 border-white/5 cursor-not-allowed"
+                                      : canPlayNow
+                                        ? "bg-white/5 hover:bg-white/10 text-slate-200 border-white/10"
+                                        : "bg-indigo-600 hover:bg-indigo-500 border-indigo-500/40 text-white"
+                                  }`}
+                                  title={isQueueLimitReached ? "Queue limit reached (2/2)" : "Add to room queue"}
+                                >
+                                  <Plus size={13} />
+                                  <span className="hidden sm:inline">
+                                    {isQueueLimitReached ? "2/2" : "Queue"}
+                                  </span>
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                ) : playlists.length === 0 ? (
+                  <div className="py-8 px-4 text-center rounded-2xl bg-white/[0.02] border border-white/5 space-y-3">
+                    <div className="w-12 h-12 rounded-2xl bg-indigo-500/10 border border-indigo-500/20 text-indigo-400 flex items-center justify-center mx-auto">
+                      <FolderHeart size={22} />
+                    </div>
+                    <div className="space-y-1">
+                      <h4 className="text-xs sm:text-sm font-bold text-white">No Playlists Yet</h4>
+                      <p className="text-[11px] text-slate-400 max-w-xs mx-auto leading-relaxed">
+                        Create playlists on your Profile page—or tap the Save icon on any song in Search, Queue, or the Player bar!
+                      </p>
+                    </div>
+                    <div className="flex items-center justify-center gap-2 flex-wrap">
+                      <Link
+                        href="/profile/me?tab=playlists"
+                        target="_blank"
+                        className="min-h-[38px] px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                      >
+                        <Plus size={13} />
+                        <span>Create on Profile</span>
+                      </Link>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab("youtube")}
+                        className="min-h-[38px] px-3.5 py-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 text-xs font-semibold cursor-pointer"
+                      >
+                        Search & Save
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  /* Playlist List View */
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      {playlists.length > 3 ? (
+                        <div className="relative flex-1">
+                          <Search
+                            size={13}
+                            className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"
+                          />
+                          <input
+                            type="text"
+                            value={playlistFilter}
+                            onChange={(e) => setPlaylistFilter(e.target.value)}
+                            placeholder="Filter your playlists or songs..."
+                            className="w-full pl-8 pr-3 py-2 rounded-xl bg-black/40 border border-white/10 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
+                          />
+                        </div>
+                      ) : (
+                        <span className="text-[11px] font-semibold text-slate-400">
+                          Tap a playlist or launch straight into the room
+                        </span>
+                      )}
+
+                      <Link
+                        href="/profile/me?tab=playlists"
+                        target="_blank"
+                        className="px-2.5 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] font-semibold text-indigo-300 hover:text-white flex items-center gap-1 shrink-0 transition-colors"
+                      >
+                        <ExternalLink size={11} />
+                        <span>Manage</span>
+                      </Link>
+                    </div>
+
+                    <div className="space-y-2 max-h-[310px] overflow-y-auto pr-0.5">
+                      {filteredPlaylists.map((pl) => (
+                        <div
+                          key={pl.id}
+                          onClick={() => setSelectedPlaylistId(pl.id)}
+                          role="button"
+                          tabIndex={0}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              setSelectedPlaylistId(pl.id);
+                            }
+                          }}
+                          className="p-2.5 rounded-2xl bg-white/[0.03] hover:bg-white/[0.06] border border-white/10 hover:border-indigo-500/40 flex items-center justify-between gap-2.5 transition-all cursor-pointer group"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                            <PlaylistCoverCollage
+                              tracks={pl.tracks}
+                              size="sm"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <h5 className="text-xs font-bold text-white truncate group-hover:text-indigo-300 transition-colors">
+                                {pl.name}
+                              </h5>
+                              <p className="text-[10px] text-slate-400 mt-0.5">
+                                {pl.tracks.length} {pl.tracks.length === 1 ? "song" : "songs"}
+                              </p>
+                            </div>
+                          </div>
+
+                            <div
+                              className="flex items-center gap-1.5 shrink-0"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              {pl.tracks.length > 0 && (isDJ || isDJFree) && onPlayPlaylist ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      onPlayPlaylist(pl, false);
+                                      onClose();
+                                    }}
+                                    className="min-h-[34px] px-2.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer active:scale-95"
+                                    title="Play Playlist"
+                                  >
+                                    <Play size={12} />
+                                    <span>Play</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      onPlayPlaylist(pl, true);
+                                      onClose();
+                                    }}
+                                    className="w-8 h-8 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 hover:text-white flex items-center justify-center cursor-pointer active:scale-95"
+                                    title="Shuffle Play"
+                                  >
+                                    <Shuffle size={12} />
+                                  </button>
+                                </>
+                              ) : pl.tracks.length > 0 && !isQueueLimitReached && onQueuePlaylist ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onQueuePlaylist(pl, false);
+                                    setActiveTab("queue");
+                                  }}
+                                  className="min-h-[34px] px-2.5 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                                  title="Queue next songs from this playlist"
+                                >
+                                  <Plus size={12} />
+                                  <span>Queue</span>
+                                </button>
+                              ) : null}
+
+                              <button
+                                type="button"
+                                onClick={() => setSelectedPlaylistId(pl.id)}
+                                className="w-8 h-8 rounded-xl bg-white/5 hover:bg-white/10 text-slate-400 hover:text-white flex items-center justify-center cursor-pointer"
+                                title="View tracks"
+                              >
+                                <ChevronRight size={14} />
+                              </button>
+                            </div>
+                          </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* 1. Search & Direct YouTube Tab */}
             {activeTab === "youtube" && (
               <div className="space-y-3.5 animate-in fade-in duration-150">
@@ -641,81 +1066,106 @@ export function MusicModal({
 
                     {/* Results Available */}
                     {!isSearching && searchResults.length > 0 && (
-                      <div className="space-y-2 max-h-[310px] overflow-y-auto pr-1">
+                      <div className="space-y-1.5 max-h-[45dvh] sm:max-h-[340px] overflow-y-auto pr-0.5">
                         <div className="flex items-center justify-between pb-1">
                           <span className="text-[11px] font-semibold text-slate-400">
                             Search Results ({searchResults.length})
                           </span>
                           <span className="text-[10px] text-slate-500">
-                            1-click play or queue
+                            Tap song to play • + to queue
                           </span>
                         </div>
 
-                        {searchResults.map((track) => (
-                          <div
-                            key={track.id}
-                            className="p-2.5 rounded-2xl bg-white/[0.03] hover:bg-white/[0.06] border border-white/10 flex items-center justify-between gap-3 transition-colors group"
-                          >
-                            <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                              <div className="relative w-14 h-10 sm:w-16 sm:h-11 rounded-xl overflow-hidden bg-black shrink-0 border border-white/10">
-                                <img
-                                  src={track.thumbnail || `https://img.youtube.com/vi/${track.id}/hqdefault.jpg`}
-                                  alt={track.title}
-                                  className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                                />
-                                {track.durationFormatted && (
-                                  <span
-                                    className={`absolute bottom-1 right-1 px-1 py-0.2 rounded text-[9px] font-mono font-bold leading-none ${
-                                      track.isLive ? "bg-rose-600 text-white" : "bg-black/80 text-slate-200"
-                                    }`}
+                        {searchResults.map((track) => {
+                          const canPlayNow = isDJ || isDJFree;
+                          return (
+                            <div
+                              key={track.id}
+                              onClick={() => {
+                                if (canPlayNow) handlePlayTrack(track);
+                              }}
+                              className={`p-2 rounded-2xl bg-white/[0.03] hover:bg-white/[0.07] border border-white/10 flex items-center justify-between gap-2.5 transition-all group ${
+                                canPlayNow ? "cursor-pointer active:scale-[0.99]" : ""
+                              }`}
+                            >
+                              <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                                <div className="relative w-11 h-11 rounded-xl overflow-hidden bg-black shrink-0 border border-white/10">
+                                  <img
+                                    src={track.thumbnail || `https://img.youtube.com/vi/${track.id}/hqdefault.jpg`}
+                                    alt={track.title}
+                                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                                  />
+                                  {canPlayNow && (
+                                    <div className="absolute inset-0 bg-black/30 flex items-center justify-center opacity-85 group-hover:opacity-100 transition-opacity">
+                                      <Play size={14} className="text-white fill-white drop-shadow" />
+                                    </div>
+                                  )}
+                                </div>
+
+                                <div className="min-w-0 flex-1">
+                                  <h5 className="text-xs font-semibold text-white line-clamp-1 group-hover:text-indigo-300 transition-colors leading-snug">
+                                    {track.title}
+                                  </h5>
+                                  <p className="text-[10px] text-slate-400 truncate mt-0.5">
+                                    {track.artist || "YouTube Track"}
+                                    {track.durationFormatted ? (
+                                      <span className={track.isLive ? " text-rose-400 font-semibold" : ""}>
+                                        {` • ${track.durationFormatted}`}
+                                      </span>
+                                    ) : null}
+                                  </p>
+                                </div>
+                              </div>
+
+                              <div
+                                className="flex items-center gap-1.5 shrink-0"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                {isRegistered && onSaveTrack && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onSaveTrack(track)}
+                                    className="w-8 h-8 rounded-xl bg-white/5 hover:bg-indigo-500/20 border border-white/10 hover:border-indigo-500/35 text-slate-300 hover:text-indigo-300 flex items-center justify-center transition-all active:scale-95 cursor-pointer"
+                                    title="Save to playlist"
                                   >
-                                    {track.durationFormatted}
-                                  </span>
+                                    <BookmarkPlus size={14} />
+                                  </button>
                                 )}
-                              </div>
 
-                              <div className="min-w-0 flex-1">
-                                <h5 className="text-xs font-bold text-white truncate group-hover:text-indigo-300 transition-colors leading-tight">
-                                  {track.title}
-                                </h5>
-                                <p className="text-[10px] text-slate-400 truncate mt-0.5">
-                                  {track.artist || "YouTube Track"}
-                                </p>
-                              </div>
-                            </div>
+                                {canPlayNow && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handlePlayTrack(track)}
+                                    className="hidden sm:flex h-8 px-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-[11px] transition-all items-center gap-1 shadow-sm active:scale-95 cursor-pointer"
+                                    title="Play Now"
+                                  >
+                                    <Play size={12} className="fill-current" />
+                                    <span>Play</span>
+                                  </button>
+                                )}
 
-                            <div className="flex items-center gap-1.5 shrink-0">
-                              {(isDJ || isDJFree) && (
                                 <button
                                   type="button"
-                                  onClick={() => handlePlayTrack(track)}
-                                  className="px-2.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-[11px] transition-all flex items-center gap-1 shadow-sm active:scale-95 cursor-pointer"
-                                  title="Play Now"
+                                  onClick={() => handleQueueTrack(track)}
+                                  disabled={isQueueLimitReached}
+                                  className={`w-8 h-8 sm:w-auto sm:h-8 sm:px-2.5 rounded-xl border text-[11px] font-semibold transition-all flex items-center justify-center gap-1 active:scale-95 cursor-pointer ${
+                                    isQueueLimitReached
+                                      ? "bg-white/5 text-slate-500 border-white/5 cursor-not-allowed"
+                                      : canPlayNow
+                                        ? "bg-white/5 hover:bg-white/10 text-slate-200 border-white/10"
+                                        : "bg-indigo-600 hover:bg-indigo-500 border-indigo-500/40 text-white shadow-sm"
+                                  }`}
+                                  title={isQueueLimitReached ? "Queue limit reached (2/2)" : "Add to upcoming songs queue"}
                                 >
-                                  <Play size={12} className="ml-0.5" />
-                                  <span>Play</span>
+                                  <Plus size={13} />
+                                  <span className="hidden sm:inline">
+                                    {isQueueLimitReached ? "Limit (2/2)" : "Queue"}
+                                  </span>
                                 </button>
-                              )}
-
-                              <button
-                                type="button"
-                                onClick={() => handleQueueTrack(track)}
-                                disabled={isQueueLimitReached}
-                                className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold transition-all flex items-center gap-1 active:scale-95 cursor-pointer ${
-                                  isQueueLimitReached
-                                    ? "bg-white/5 text-slate-500 border-white/5 cursor-not-allowed"
-                                    : isDJ || isDJFree
-                                      ? "bg-white/5 hover:bg-white/10 text-slate-200 border-white/10"
-                                      : "bg-indigo-600 hover:bg-indigo-500 border-indigo-500/40 text-white shadow-sm"
-                                }`}
-                                title="Add to upcoming songs queue"
-                              >
-                                <Plus size={12} />
-                                <span>{isQueueLimitReached ? "Limit (2/2)" : "Queue"}</span>
-                              </button>
+                              </div>
                             </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
 
@@ -796,24 +1246,30 @@ export function MusicModal({
                     </div>
                   </div>
                 ) : (
-                  <div className="space-y-2 max-h-[340px] overflow-y-auto pr-0.5">
+                  <div className="space-y-1.5 max-h-[45dvh] sm:max-h-[340px] overflow-y-auto pr-0.5">
                     {queue.map((track, index) => {
                       const isOwner =
                         track.addedByIdentity?.toLowerCase().trim() ===
                         currentIdentity.toLowerCase().trim();
+                      const canPlayNow = isDJ || isDJFree;
 
                       return (
                         <div
                           key={track.queueId || `q-${index}`}
-                          className="p-2.5 rounded-2xl bg-white/[0.03] hover:bg-white/[0.05] border border-white/10 flex items-center justify-between gap-3 transition-colors group"
+                          onClick={() => {
+                            if (canPlayNow) onPlayQueuedTrack(track.queueId);
+                          }}
+                          className={`p-2 rounded-2xl bg-white/[0.03] hover:bg-white/[0.06] border border-white/10 flex items-center justify-between gap-2 transition-all group ${
+                            canPlayNow ? "cursor-pointer active:scale-[0.99]" : ""
+                          }`}
                         >
                           {/* Left: Index + Thumbnail + Title */}
-                          <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                            <span className="w-5 text-center text-xs font-mono font-bold text-slate-500 shrink-0">
-                              #{index + 1}
+                          <div className="flex items-center gap-2 min-w-0 flex-1">
+                            <span className="w-5 text-center text-[11px] font-mono font-bold text-slate-500 shrink-0">
+                              {index + 1}
                             </span>
 
-                            <div className="relative w-12 h-12 rounded-xl overflow-hidden bg-black shrink-0 border border-white/10">
+                            <div className="relative w-11 h-11 rounded-xl overflow-hidden bg-black shrink-0 border border-white/10">
                               {track.thumbnail ? (
                                 <img
                                   src={track.thumbnail}
@@ -825,43 +1281,63 @@ export function MusicModal({
                                   <Disc3 size={16} />
                                 </div>
                               )}
+                              {canPlayNow && (
+                                <div className="absolute inset-0 bg-black/30 flex items-center justify-center opacity-85 group-hover:opacity-100 transition-opacity">
+                                  <Play size={13} className="text-white fill-white drop-shadow" />
+                                </div>
+                              )}
                             </div>
 
                             <div className="min-w-0 flex-1">
-                              <h5 className="text-xs font-bold text-white truncate leading-tight">
+                              <h5 className="text-xs font-semibold text-white line-clamp-1 leading-snug">
                                 {track.title}
                               </h5>
                               <p className="text-[10px] text-slate-400 truncate mt-0.5">
                                 {isOwner ? (
                                   <span className="text-indigo-300 font-semibold">Added by you</span>
                                 ) : (
-                                  <span>Added by {track.addedByName || "Guest"}</span>
+                                  <span>By {track.addedByName || "Guest"}</span>
                                 )}
+                                {track.durationFormatted ? ` • ${track.durationFormatted}` : ""}
                               </p>
                             </div>
                           </div>
 
-                          {/* Right: DJ Play Button & Remove Controls */}
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            {/* Play button: for DJ or anyone when DJ is free */}
-                            {(isDJ || isDJFree) && (
+                          {/* Right: Save, DJ Play Button & Remove Controls */}
+                          <div
+                            className="flex items-center gap-1 shrink-0"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {isRegistered && onSaveTrack && (
+                              <button
+                                type="button"
+                                onClick={() => onSaveTrack(track)}
+                                className="w-8 h-8 rounded-xl bg-white/5 hover:bg-indigo-500/20 text-slate-300 hover:text-indigo-300 border border-white/10 hover:border-indigo-500/35 transition-all cursor-pointer flex items-center justify-center active:scale-95"
+                                title="Save song to my playlist"
+                              >
+                                <BookmarkPlus size={13} />
+                              </button>
+                            )}
+
+                            {/* Play button: desktop pill */}
+                            {canPlayNow && (
                               <button
                                 type="button"
                                 onClick={() => onPlayQueuedTrack(track.queueId)}
-                                className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold transition-all cursor-pointer flex items-center gap-1 shadow-sm active:scale-95"
+                                className="hidden sm:flex h-8 px-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold transition-all cursor-pointer items-center gap-1 shadow-sm active:scale-95"
                                 title="Play this song now"
                               >
-                                <Play size={12} />
+                                <Play size={12} className="fill-current" />
                                 <span>Play</span>
                               </button>
                             )}
 
-                            {/* Remove button: DJ can remove any track; users can remove their own */}
+                            {/* Remove button */}
                             {(isDJ || isOwner || canModerateAux || isDJFree) && (
                               <button
                                 type="button"
                                 onClick={() => onRemoveFromQueue(track.queueId)}
-                                className="p-1.5 rounded-lg bg-white/5 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 border border-white/5 hover:border-rose-500/30 transition-all cursor-pointer"
+                                className="w-8 h-8 rounded-xl bg-white/5 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 border border-white/5 hover:border-rose-500/30 transition-all cursor-pointer flex items-center justify-center active:scale-95"
                                 title={isOwner ? "Cancel your song" : "Remove from queue"}
                               >
                                 <Trash2 size={13} />

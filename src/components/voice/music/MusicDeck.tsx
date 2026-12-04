@@ -18,6 +18,7 @@ import {
   Plus,
   AlertCircle,
   Volume1,
+  BookmarkPlus,
 } from "lucide-react";
 import { MusicTrack, RoomMusicState } from "@/lib/music-types";
 import { JunctionParticipant } from "@/lib/types";
@@ -31,8 +32,10 @@ interface MusicDeckProps {
   isExpanded: boolean;
   isDeafened?: boolean;
   isRoomMinimized?: boolean;
+  isRegistered?: boolean;
   onToggleExpand: () => void;
-  onOpenMusicModal: (tab?: "youtube" | "queue") => void;
+  onOpenMusicModal: (tab?: "playlists" | "youtube" | "queue") => void;
+  onSaveTrack?: (track: MusicTrack) => void;
   onTogglePlayback: (isPlaying: boolean, currentSeek: number) => void;
   onSeek: (seekTime: number) => void;
   onReleaseAux: () => void;
@@ -49,7 +52,7 @@ declare global {
   }
 }
 
-export function MusicDeck({
+export const MusicDeck = React.memo(function MusicDeck({
   musicState,
   participants = [],
   currentIdentity,
@@ -58,8 +61,10 @@ export function MusicDeck({
   isExpanded,
   isDeafened = false,
   isRoomMinimized = false,
+  isRegistered = false,
   onToggleExpand,
   onOpenMusicModal,
+  onSaveTrack,
   onTogglePlayback,
   onSeek,
   onReleaseAux,
@@ -384,18 +389,22 @@ export function MusicDeck({
     return () => clearInterval(heartbeatTimer);
   }, [isAuxHolder, musicState.isPlaying, isPlayerReady]);
 
-  // Track progress ticker & continuous listener drift correction (every 500ms)
+  // Track progress ticker & continuous listener drift correction (every 1000ms)
   useEffect(() => {
     if (progressIntervalRef.current) clearInterval(progressIntervalRef.current);
 
     if (musicState.isPlaying && isPlayerReady) {
       progressIntervalRef.current = setInterval(() => {
         if (!playerRef.current) return;
+        // Skip UI progress updates while tab is hidden in background
+        if (typeof document !== "undefined" && document.hidden && isAuxHolder) return;
         try {
           const current = playerRef.current.getCurrentTime?.() || 0;
           const dur = playerRef.current.getDuration?.() || 0;
-          setCurrentTime(current);
-          if (dur > 0) setDuration(dur);
+          if (typeof document === "undefined" || !document.hidden) {
+            setCurrentTime(current);
+            if (dur > 0) setDuration(dur);
+          }
 
           // Listeners: Check drift to stay in lock-step
           if (!isAuxHolder) {
@@ -414,7 +423,7 @@ export function MusicDeck({
             }
           }
         } catch {}
-      }, 500);
+      }, 1000);
     }
 
     return () => {
@@ -464,6 +473,56 @@ export function MusicDeck({
   const isMusicActive = Boolean(musicState.isActive && musicState.currentTrack);
   const track = musicState.currentTrack;
 
+  const progressPercent =
+    !track?.isLive && duration > 0
+      ? Math.min(100, Math.max(0, (currentTime / duration) * 100))
+      : 0;
+
+  const renderVolumePopover = (alignClass = "right-0") =>
+    isVolumeSliderOpen ? (
+      <>
+        <div
+          className="fixed inset-0 z-40"
+          onClick={() => setIsVolumeSliderOpen(false)}
+        />
+        <div
+          className={`absolute ${alignClass} top-full mt-2 z-50 p-3 bg-[#11131C] border border-white/10 rounded-2xl shadow-2xl w-48 animate-in fade-in zoom-in-95`}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="flex items-center justify-between text-[11px] mb-2 text-slate-300">
+            <span>My Music Volume</span>
+            <button
+              type="button"
+              onClick={toggleMute}
+              className="text-[10px] text-indigo-400 hover:underline cursor-pointer font-medium"
+            >
+              {isLocalMuted ? "Unmute" : "Mute"}
+            </button>
+          </div>
+          <input
+            type="range"
+            min="0"
+            max="100"
+            value={isEffectiveMuted ? 0 : localVolume}
+            onChange={(e) => handleVolumeChange(Number(e.target.value))}
+            className="w-full accent-indigo-500 h-1.5 bg-white/10 rounded-lg cursor-pointer"
+          />
+          <div className="flex justify-between text-[9px] text-slate-500 mt-1 font-mono">
+            <span>0%</span>
+            <span className="text-indigo-300 font-semibold">
+              {isEffectiveMuted ? "Muted" : `${localVolume}%`}
+            </span>
+            <span>100%</span>
+          </div>
+          {isDeafened && (
+            <p className="text-[10px] text-amber-300 mt-1.5 text-center">
+              Room audio is deafened
+            </p>
+          )}
+        </div>
+      </>
+    ) : null;
+
   return (
     <div className="w-full transition-all duration-300 relative z-30">
       {/* ─── PERMANENT YOUTUBE PLAYER CONTAINER ─── */}
@@ -476,7 +535,7 @@ export function MusicDeck({
         }
         aria-hidden={!isMusicActive || !isExpanded || isRoomMinimized}
       >
-        <div className="bg-[#0B0C12]/95 border border-indigo-500/25 rounded-2xl sm:rounded-3xl overflow-hidden shadow-[0_12px_45px_rgba(0,0,0,0.7)] backdrop-blur-2xl">
+        <div className="bg-[#0B0C12]/98 sm:bg-[#0B0C12]/95 border border-indigo-500/25 rounded-2xl sm:rounded-3xl overflow-hidden shadow-[0_12px_45px_rgba(0,0,0,0.7)] sm:backdrop-blur-2xl">
           {/* Expanded Theatre Header */}
           <div className="px-3 sm:px-4 py-2 sm:py-2.5 bg-white/[0.03] border-b border-white/5 flex items-center justify-between gap-2">
             {/* Left: DJ Status Pill */}
@@ -543,40 +602,7 @@ export function MusicDeck({
                     {isEffectiveMuted ? "0%" : `${localVolume}%`}
                   </span>
                 </button>
-
-                {isVolumeSliderOpen && (
-                  <>
-                    <div
-                      className="fixed inset-0 z-40"
-                      onClick={() => setIsVolumeSliderOpen(false)}
-                    />
-                    <div className="absolute right-0 top-full mt-2 z-50 p-3 bg-[#11131C] border border-white/10 rounded-2xl shadow-xl w-48 animate-in fade-in zoom-in-95">
-                      <div className="flex items-center justify-between text-[11px] mb-2 text-slate-300">
-                        <span>Personal Volume</span>
-                        <button
-                          type="button"
-                          onClick={toggleMute}
-                          className="text-[10px] text-indigo-400 hover:underline cursor-pointer font-medium"
-                        >
-                          {isLocalMuted ? "Unmute" : "Mute"}
-                        </button>
-                      </div>
-                      <input
-                        type="range"
-                        min="0"
-                        max="100"
-                        value={isEffectiveMuted ? 0 : localVolume}
-                        onChange={(e) => handleVolumeChange(Number(e.target.value))}
-                        className="w-full accent-indigo-500 h-1.5 bg-white/10 rounded-lg cursor-pointer"
-                      />
-                      {isDeafened && (
-                        <p className="text-[10px] text-amber-300 mt-1.5 text-center">
-                          Room audio is deafened
-                        </p>
-                      )}
-                    </div>
-                  </>
-                )}
+                {renderVolumePopover("right-0")}
               </div>
 
               {/* Minimize Theatre to Audio Bar */}
@@ -663,6 +689,17 @@ export function MusicDeck({
                 <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-indigo-500/15 text-indigo-300 border border-indigo-500/25">
                   {track.isLive ? "LIVE" : "SYNC"}
                 </span>
+                {isRegistered && onSaveTrack && (
+                  <button
+                    type="button"
+                    onClick={() => onSaveTrack(track)}
+                    className="h-7 px-2 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-300 hover:text-white flex items-center gap-1 text-[10px] font-semibold transition-all cursor-pointer active:scale-95"
+                    title="Save this song to one of your playlists"
+                  >
+                    <BookmarkPlus size={12} />
+                    <span className="hidden xs:inline">Save</span>
+                  </button>
+                )}
                 {track.url && (
                   <a
                     href={track.url}
@@ -699,9 +736,9 @@ export function MusicDeck({
             {/* Add Song Button */}
             <button
               type="button"
-              onClick={() => onOpenMusicModal("youtube")}
+              onClick={() => onOpenMusicModal(isRegistered ? "playlists" : "youtube")}
               className="flex-1 sm:flex-initial h-8 sm:h-9 px-3 rounded-xl bg-white/10 hover:bg-white/15 text-white border border-white/10 text-xs font-semibold transition-all flex items-center justify-center gap-1.5 active:scale-95 cursor-pointer"
-              title="Add YouTube track to queue or play now"
+              title="Browse playlists or add YouTube track"
             >
               <Plus size={14} className="text-emerald-400 shrink-0" />
               <span>{isAuxHolder ? "Change Song" : "+ Add Song"}</span>
@@ -726,16 +763,190 @@ export function MusicDeck({
       {/* ─── COMPACT MINI-BAR / ADAPTIVE AUDIO DECK ─── */}
       {/* Visible when isMusicActive is true, isExpanded is FALSE, and room is NOT minimized */}
       {isMusicActive && !isExpanded && !isRoomMinimized && track && (
-        <div className="relative z-30 w-full max-w-7xl mx-auto px-2 sm:px-6 mt-2.5 sm:mt-4 mb-2 animate-in fade-in duration-200">
-          <div className="relative z-30 bg-[#0E1017]/95 backdrop-blur-2xl border border-white/10 rounded-2xl sm:rounded-full px-2 py-1.5 sm:px-4 sm:py-2 shadow-[0_8px_30px_rgba(0,0,0,0.6)] flex items-center justify-between gap-1.5 sm:gap-3">
+        <div className="relative z-30 w-full max-w-7xl mx-auto px-2.5 sm:px-6 mt-2.5 sm:mt-4 mb-2 animate-in fade-in duration-200">
+          {/* MOBILE 2-ROW MINI-PLAYER CARD (< sm) */}
+          <div className="sm:hidden relative z-30 bg-[#0E1017]/98 border border-white/10 rounded-2xl p-2.5 shadow-[0_10px_30px_rgba(0,0,0,0.65)] space-y-2">
+            {/* Row 1: Thumbnail + Full Readable Title + Primary Play/Expand */}
+            <div className="flex items-center justify-between gap-2.5">
+              <div
+                onClick={() => onOpenMusicModal?.(isRegistered ? "playlists" : "queue")}
+                className="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer active:opacity-85"
+              >
+                <div className="relative w-10 h-10 rounded-xl overflow-hidden shrink-0 bg-indigo-950/40 border border-indigo-500/30 flex items-center justify-center">
+                  {track.thumbnail ? (
+                    <img
+                      src={track.thumbnail}
+                      alt={track.title}
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <Headphones size={16} className="text-indigo-400" />
+                  )}
+                  {musicState.isPlaying && (
+                    <div className="absolute inset-0 bg-black/40 flex items-center justify-center gap-0.5">
+                      <span className="w-0.5 h-3 bg-emerald-400 rounded-full animate-bounce [animation-delay:-0.3s]" />
+                      <span className="w-0.5 h-4 bg-emerald-400 rounded-full animate-bounce [animation-delay:-0.15s]" />
+                      <span className="w-0.5 h-2 bg-emerald-400 rounded-full animate-bounce" />
+                    </div>
+                  )}
+                </div>
+
+                <div className="min-w-0 flex-1">
+                  <h4 className="text-xs font-bold text-white truncate leading-snug">
+                    {track.title}
+                  </h4>
+                  <div className="flex items-center gap-1.5 text-[10px] text-slate-400 mt-0.5 min-w-0">
+                    <span className="text-amber-300 font-semibold truncate">
+                      {isAuxHolder ? "DJ: You 🎧" : isAuxFree ? "DJ: Open" : `DJ: ${musicState.auxHolderName || "Room"}`}
+                    </span>
+                    {!track.isLive && duration > 0 ? (
+                      <>
+                        <span className="text-slate-600 shrink-0">•</span>
+                        <span className="font-mono text-slate-400 shrink-0">
+                          {formatSeconds(currentTime)}/{formatSeconds(duration)}
+                        </span>
+                      </>
+                    ) : track.isLive ? (
+                      <span className="px-1 rounded text-[9px] font-bold bg-rose-500/20 text-rose-300">
+                        LIVE
+                      </span>
+                    ) : null}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                {autoplayBlocked && (
+                  <button
+                    type="button"
+                    onClick={handleUnblockAudio}
+                    className="h-8 px-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-[11px] font-bold flex items-center gap-1 animate-pulse cursor-pointer"
+                  >
+                    <Volume1 size={12} />
+                    <span>Listen</span>
+                  </button>
+                )}
+
+                {canControlPlayback && (
+                  <button
+                    type="button"
+                    onClick={handleTogglePlay}
+                    className="w-9 h-9 rounded-full bg-indigo-600 hover:bg-indigo-500 text-white flex items-center justify-center transition-all active:scale-95 shadow-md shadow-indigo-600/30 shrink-0 cursor-pointer"
+                    title={musicState.isPlaying ? "Pause" : "Play"}
+                  >
+                    {musicState.isPlaying ? <Pause size={15} /> : <Play size={15} className="ml-0.5" />}
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={onToggleExpand}
+                  className="w-9 h-9 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 hover:text-white flex items-center justify-center transition-all active:scale-95 shrink-0 cursor-pointer"
+                  title="Expand Video Player"
+                >
+                  <Maximize2 size={14} />
+                </button>
+              </div>
+            </div>
+
+            {/* Subtle Progress Bar */}
+            {!track.isLive && duration > 0 && (
+              <div className="w-full h-1 rounded-full bg-white/10 overflow-hidden">
+                <div
+                  className="h-full bg-indigo-500 rounded-full transition-[width] duration-300"
+                  style={{ width: `${progressPercent}%` }}
+                />
+              </div>
+            )}
+
+            {/* Row 2: Clear Labeled Action Strip */}
+            <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-white/5">
+              <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-x-auto no-scrollbar">
+                <button
+                  type="button"
+                  onClick={() => onOpenMusicModal?.(isRegistered ? "playlists" : "youtube")}
+                  className="h-8 px-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 text-[11px] font-semibold flex items-center gap-1 shrink-0 cursor-pointer active:scale-95"
+                >
+                  <Headphones size={12} className="text-indigo-400 shrink-0" />
+                  <span>{isRegistered ? "Playlists" : "Songs"}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onOpenMusicModal("queue")}
+                  className="h-8 px-2.5 rounded-xl bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-200 text-[11px] font-semibold flex items-center gap-1 shrink-0 cursor-pointer active:scale-95"
+                >
+                  <ListMusic size={12} className="text-indigo-400 shrink-0" />
+                  <span>Queue{musicState.queue?.length ? ` (${musicState.queue.length})` : ""}</span>
+                </button>
+
+                {isRegistered && onSaveTrack && (
+                  <button
+                    type="button"
+                    onClick={() => onSaveTrack(track)}
+                    className="h-8 px-2.5 rounded-xl bg-white/5 hover:bg-indigo-500/20 border border-white/10 text-slate-200 text-[11px] font-semibold flex items-center gap-1 shrink-0 cursor-pointer active:scale-95"
+                  >
+                    <BookmarkPlus size={12} className="text-indigo-400 shrink-0" />
+                    <span>Save</span>
+                  </button>
+                )}
+
+                {isAuxFree && (
+                  <button
+                    type="button"
+                    onClick={onClaimAux}
+                    className="h-8 px-2.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 text-[11px] font-bold flex items-center gap-1 shrink-0 cursor-pointer active:scale-95"
+                  >
+                    <Sparkles size={11} className="shrink-0" />
+                    <span>Be DJ</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                {/* Mobile Volume Control */}
+                <div className="relative z-40">
+                  <button
+                    type="button"
+                    onClick={() => setIsVolumeSliderOpen(!isVolumeSliderOpen)}
+                    className="h-8 px-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 flex items-center gap-1 text-[10px] font-mono cursor-pointer active:scale-95"
+                    title="My Music Volume"
+                  >
+                    {isEffectiveMuted || localVolume === 0 ? (
+                      <VolumeX size={13} className="text-rose-400" />
+                    ) : (
+                      <Volume2 size={13} className="text-indigo-400" />
+                    )}
+                    <span>{isEffectiveMuted ? "0%" : `${localVolume}%`}</span>
+                  </button>
+                  {renderVolumePopover("right-0")}
+                </div>
+
+                {/* End Music */}
+                {(isAuxHolder || canModerateAux || isAuxFree) && (
+                  <button
+                    type="button"
+                    onClick={onStopMusic}
+                    className="w-8 h-8 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 flex items-center justify-center shrink-0 cursor-pointer active:scale-95"
+                    title="End Music (Turn Off Player)"
+                  >
+                    <Square size={11} className="fill-current" />
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* DESKTOP / TABLET SINGLE-ROW PILL BAR (sm+) */}
+          <div className="hidden sm:flex relative z-30 bg-[#0E1017]/95 backdrop-blur-2xl border border-white/10 rounded-full px-4 py-2 shadow-[0_8px_30px_rgba(0,0,0,0.6)] items-center justify-between gap-3">
             {/* Track Info (Clickable to open Music Modal) */}
             <div
-              onClick={() => onOpenMusicModal?.("queue")}
-              className="flex items-center gap-2 min-w-0 flex-1 cursor-pointer group/track"
-              title="Click to view queue or change songs"
+              onClick={() => onOpenMusicModal?.(isRegistered ? "playlists" : "queue")}
+              className="flex items-center gap-2.5 min-w-0 flex-1 cursor-pointer group/track"
+              title="Click to view playlists, queue, or change songs"
             >
               {/* Thumbnail / Animated Equalizer Bars */}
-              <div className="relative w-8 h-8 sm:w-9 sm:h-9 rounded-xl sm:rounded-full overflow-hidden shrink-0 bg-indigo-950/40 border border-indigo-500/30 flex items-center justify-center">
+              <div className="relative w-9 h-9 rounded-full overflow-hidden shrink-0 bg-indigo-950/40 border border-indigo-500/30 flex items-center justify-center">
                 {track.thumbnail ? (
                   <img
                     src={track.thumbnail}
@@ -759,19 +970,19 @@ export function MusicDeck({
                   <h4 className="text-xs font-semibold text-white truncate group-hover/track:text-indigo-300 transition-colors">
                     {track.title}
                   </h4>
-                  <span className="px-1.5 py-0.2 rounded text-[9px] font-semibold bg-indigo-500/15 text-indigo-300 border border-indigo-500/20 shrink-0 hidden sm:inline">
+                  <span className="px-1.5 py-0.2 rounded text-[9px] font-semibold bg-indigo-500/15 text-indigo-300 border border-indigo-500/20 shrink-0">
                     {track.isLive ? "LIVE" : "SYNC"}
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5 text-[10px] text-slate-400 mt-0.5 min-w-0">
                   <span className="shrink-0 text-slate-500">DJ:</span>
-                  <span className="text-amber-300 font-medium truncate max-w-[75px] xs:max-w-[120px] sm:max-w-none shrink-0">
+                  <span className="text-amber-300 font-medium truncate shrink-0">
                     {isAuxHolder ? "You 🎧" : isAuxFree ? "Open" : musicState.auxHolderName || "Room"}
                   </span>
                   {!track.isLive && duration > 0 && (
                     <>
-                      <span className="hidden sm:inline text-slate-600">•</span>
-                      <span className="font-mono text-slate-500 hidden sm:inline text-[9px]">
+                      <span className="text-slate-600">•</span>
+                      <span className="font-mono text-slate-500 text-[9px]">
                         {formatSeconds(currentTime)} / {formatSeconds(duration)}
                       </span>
                     </>
@@ -781,7 +992,7 @@ export function MusicDeck({
             </div>
 
             {/* Right Controls */}
-            <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+            <div className="flex items-center gap-1.5 shrink-0">
               {/* Autoplay unblock button */}
               {autoplayBlocked && (
                 <button
@@ -794,6 +1005,21 @@ export function MusicDeck({
                 </button>
               )}
 
+              {/* Save Playing Track to Personal Playlist */}
+              {isRegistered && onSaveTrack && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSaveTrack(track);
+                  }}
+                  className="w-8 h-8 rounded-full bg-indigo-500/15 hover:bg-indigo-500/30 border border-indigo-500/30 text-indigo-300 hover:text-white transition-all flex items-center justify-center shrink-0 cursor-pointer active:scale-95"
+                  title="Save song to my playlist"
+                >
+                  <BookmarkPlus size={13} />
+                </button>
+              )}
+
               {/* Queue Button */}
               <button
                 type="button"
@@ -801,11 +1027,11 @@ export function MusicDeck({
                   e.stopPropagation();
                   onOpenMusicModal("queue");
                 }}
-                className="px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-full bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-500/35 text-indigo-300 text-[10px] font-semibold flex items-center gap-1 transition-all active:scale-95 cursor-pointer shrink-0"
+                className="px-2.5 py-1 rounded-full bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-500/35 text-indigo-300 text-[10px] font-semibold flex items-center gap-1 transition-all active:scale-95 cursor-pointer shrink-0"
                 title="View Song Queue"
               >
                 <ListMusic size={11} className="shrink-0" />
-                <span className="hidden xs:inline">Queue</span>
+                <span>Queue</span>
                 {Boolean(musicState.queue?.length) && (
                   <span className="font-bold">({musicState.queue.length})</span>
                 )}
@@ -819,12 +1045,11 @@ export function MusicDeck({
                     e.stopPropagation();
                     onClaimAux();
                   }}
-                  className="px-2 py-0.5 rounded-full bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 text-[10px] font-bold flex items-center gap-1 transition-all active:scale-95 cursor-pointer shrink-0 shadow-xs shadow-emerald-500/20"
+                  className="px-2.5 py-1 rounded-full bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-300 text-[10px] font-bold flex items-center gap-1 transition-all active:scale-95 cursor-pointer shrink-0 shadow-xs shadow-emerald-500/20"
                   title="Become DJ to control music"
                 >
                   <Sparkles size={10} className="shrink-0 text-emerald-400" />
-                  <span className="hidden xs:inline">Become DJ</span>
-                  <span className="xs:hidden">DJ</span>
+                  <span>Become DJ</span>
                 </button>
               )}
 
@@ -833,7 +1058,7 @@ export function MusicDeck({
                 <button
                   type="button"
                   onClick={handleTogglePlay}
-                  className="w-7 h-7 sm:w-8 sm:h-8 rounded-full bg-indigo-600 hover:bg-indigo-500 text-white flex items-center justify-center transition-all active:scale-95 shadow-md shadow-indigo-600/30 shrink-0 cursor-pointer"
+                  className="w-8 h-8 rounded-full bg-indigo-600 hover:bg-indigo-500 text-white flex items-center justify-center transition-all active:scale-95 shadow-md shadow-indigo-600/30 shrink-0 cursor-pointer"
                   title={musicState.isPlaying ? "Pause" : "Play"}
                 >
                   {musicState.isPlaying ? <Pause size={13} /> : <Play size={13} className="ml-0.5" />}
@@ -845,7 +1070,7 @@ export function MusicDeck({
                 <button
                   type="button"
                   onClick={() => setIsVolumeSliderOpen(!isVolumeSliderOpen)}
-                  className="w-7 h-7 sm:w-8 sm:h-8 rounded-full bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white transition-all flex items-center justify-center shrink-0 cursor-pointer"
+                  className="w-8 h-8 rounded-full bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white transition-all flex items-center justify-center shrink-0 cursor-pointer"
                   title="My Music Volume"
                 >
                   {isEffectiveMuted || localVolume === 0 ? (
@@ -854,54 +1079,14 @@ export function MusicDeck({
                     <Volume2 size={14} className="text-indigo-400" />
                   )}
                 </button>
-
-                {isVolumeSliderOpen && (
-                  <>
-                    <div
-                      className="fixed inset-0 z-40"
-                      onClick={() => setIsVolumeSliderOpen(false)}
-                    />
-                    <div className="absolute right-0 top-full mt-2.5 z-50 p-3 bg-[#11131C] border border-white/10 rounded-2xl shadow-2xl w-48 animate-in fade-in zoom-in-95">
-                      <div className="flex items-center justify-between text-[11px] mb-2 text-slate-300">
-                        <span>My Music Volume</span>
-                        <button
-                          type="button"
-                          onClick={toggleMute}
-                          className="text-[10px] text-indigo-400 hover:underline cursor-pointer font-medium"
-                        >
-                          {isLocalMuted ? "Unmute" : "Mute"}
-                        </button>
-                      </div>
-                      <input
-                        type="range"
-                        min="0"
-                        max="100"
-                        value={isEffectiveMuted ? 0 : localVolume}
-                        onChange={(e) => handleVolumeChange(Number(e.target.value))}
-                        className="w-full accent-indigo-500 h-1.5 bg-white/10 rounded-lg cursor-pointer"
-                      />
-                      <div className="flex justify-between text-[9px] text-slate-500 mt-1 font-mono">
-                        <span>0%</span>
-                        <span className="text-indigo-300 font-semibold">
-                          {isEffectiveMuted ? "Muted" : `${localVolume}%`}
-                        </span>
-                        <span>100%</span>
-                      </div>
-                      {isDeafened && (
-                        <p className="text-[10px] text-amber-300 mt-1.5 text-center">
-                          Room audio is deafened
-                        </p>
-                      )}
-                    </div>
-                  </>
-                )}
+                {renderVolumePopover("right-0")}
               </div>
 
               {/* Expand to Video Stage */}
               <button
                 type="button"
                 onClick={onToggleExpand}
-                className="w-7 h-7 sm:w-8 sm:h-8 rounded-full bg-white/5 hover:bg-white/10 text-slate-400 hover:text-white transition-all flex items-center justify-center shrink-0 cursor-pointer"
+                className="w-8 h-8 rounded-full bg-white/5 hover:bg-white/10 text-slate-400 hover:text-white transition-all flex items-center justify-center shrink-0 cursor-pointer"
                 title="Expand Theatre Video"
               >
                 <Maximize2 size={14} />
@@ -915,19 +1100,19 @@ export function MusicDeck({
                     e.stopPropagation();
                     onStopMusic();
                   }}
-                  className="w-7 h-7 sm:w-8 sm:h-8 rounded-full bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 hover:text-rose-200 transition-all flex items-center justify-center shrink-0 cursor-pointer"
+                  className="w-8 h-8 rounded-full bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 hover:text-rose-200 transition-all flex items-center justify-center shrink-0 cursor-pointer"
                   title="End Music (Turn Off Player)"
                 >
                   <Square size={11} className="fill-current" />
                 </button>
               )}
 
-              {/* Browse Tracks / Queue Modal Button */}
+              {/* Browse Tracks / Playlists Modal Button */}
               <button
                 type="button"
-                onClick={() => onOpenMusicModal?.("youtube")}
-                className="hidden sm:flex w-7 h-7 sm:w-8 sm:h-8 rounded-full bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/30 text-indigo-300 hover:text-white items-center justify-center transition-all shrink-0 cursor-pointer"
-                title="Open Music Player & Queue"
+                onClick={() => onOpenMusicModal?.()}
+                className="flex w-8 h-8 rounded-full bg-indigo-600/20 hover:bg-indigo-600/30 border border-indigo-500/30 text-indigo-300 hover:text-white items-center justify-center transition-all shrink-0 cursor-pointer"
+                title="Open Music Player & Playlists"
               >
                 <Headphones size={13} />
               </button>
@@ -937,4 +1122,4 @@ export function MusicDeck({
       )}
     </div>
   );
-}
+});

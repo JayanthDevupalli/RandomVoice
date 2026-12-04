@@ -4,7 +4,6 @@ import { useEffect, useState, useRef, useCallback, useMemo } from "react";
 import { createPortal } from "react-dom";
 import { useRouter } from "next/navigation";
 import { GuestUser, Junction, JunctionParticipant, RoomChatMessage, UserRole, WaitingGuest } from "@/lib/types";
-import { useAudioVisualizer } from "@/hooks/useAudioVisualizer";
 import { useUser } from "@/hooks/useUser";
 import { UserAvatar, AVATAR_ICON_MAP } from "@/components/ui/UserAvatar";
 import { ProfilePreviewModal } from "@/components/profile/ProfilePreviewModal";
@@ -83,7 +82,9 @@ import {
 } from "lucide-react";
 import { MusicDeck } from "./music/MusicDeck";
 import { MusicModal } from "./music/MusicModal";
-import { RoomMusicState, MusicTrack, QueuedTrack } from "@/lib/music-types";
+import { SaveToPlaylistModal } from "./music/SaveToPlaylistModal";
+import { RoomMusicState, MusicTrack, QueuedTrack, UserPlaylist } from "@/lib/music-types";
+import { useUserPlaylists } from "@/hooks/useUserPlaylists";
 import { parseMessageContent } from "@/lib/chat-utils";
 import { detectSafetyConcern, hasBlockedMaliciousLink } from "@/lib/safety-utils";
 import { RotatingVibeBanner, SafetyComposerNudge, SafeMessageText } from "@/components/safety/SafetyNudges";
@@ -728,13 +729,41 @@ export function JunctionRoom({
   const musicStateRef = useRef(musicState);
   musicStateRef.current = musicState;
   const [isMusicModalOpen, setIsMusicModalOpen] = useState(false);
-  const [musicModalInitialTab, setMusicModalInitialTab] = useState<"youtube" | "queue" | "pass_dj">("youtube");
+  const [musicModalInitialTab, setMusicModalInitialTab] = useState<"playlists" | "youtube" | "queue" | "pass_dj">("youtube");
   const [isMusicExpanded, setIsMusicExpanded] = useState(false);
+  const [saveModalTrack, setSaveModalTrack] = useState<MusicTrack | null>(null);
 
-  const handleOpenMusicModal = useCallback((tab: "youtube" | "queue" | "pass_dj" = "youtube") => {
-    setMusicModalInitialTab(tab);
-    setIsMusicModalOpen(true);
+  const {
+    playlists: userPlaylists,
+    isLoading: isLoadingPlaylists,
+    createPlaylist,
+    updatePlaylist,
+    addTracksToPlaylist,
+    removeTrackFromPlaylist,
+  } = useUserPlaylists({
+    isRegistered,
+    autoLoad: isRegistered,
+  });
+
+  const handleToggleMusicExpand = useCallback(() => {
+    setIsMusicExpanded((prev) => !prev);
   }, []);
+
+  const handleRequestSaveTrack = useCallback((track: MusicTrack) => {
+    setSaveModalTrack(track);
+  }, []);
+
+  const handleOpenMusicModal = useCallback((tab?: "playlists" | "youtube" | "queue" | "pass_dj") => {
+    const resolvedTab =
+      tab ??
+      (musicStateRef.current.isActive
+        ? "queue"
+        : isRegistered && userPlaylists.length > 0
+          ? "playlists"
+          : "youtube");
+    setMusicModalInitialTab(resolvedTab);
+    setIsMusicModalOpen(true);
+  }, [isRegistered, userPlaylists.length]);
 
   // Floating Minimized Draggable Pill State & Handlers
   const [minimizedPillPos, setMinimizedPillPos] = useState<{ x: number; y: number } | null>(null);
@@ -978,6 +1007,18 @@ export function JunctionRoom({
   );
 
   const [activeSpeakers, setActiveSpeakers] = useState<string[]>([]);
+  const handleActiveSpeakersChange = useCallback((nextSpeakers: string[]) => {
+    const normalized = nextSpeakers.slice().sort();
+    setActiveSpeakers((prev) => {
+      if (
+        prev.length === normalized.length &&
+        prev.every((id, idx) => id === normalized[idx])
+      ) {
+        return prev;
+      }
+      return normalized;
+    });
+  }, []);
 
   // Instant platform suspension guard
   useEffect(() => {
@@ -1177,7 +1218,11 @@ export function JunctionRoom({
       setIsExpirationWarningOpen(false);
       return;
     }
+    let timeoutId: ReturnType<typeof setTimeout>;
+    let cancelled = false;
+
     const updateTime = () => {
+      if (cancelled) return;
       const now = Date.now();
       const diff = junction.expiresAt! - now;
       if (diff <= 0) {
@@ -1186,7 +1231,7 @@ export function JunctionRoom({
         setKickedNotice("This room's scheduled duration has ended. Returning to lobby...");
         return;
       }
-      setTimeLeftMs(diff);
+
       if (diff > 5 * 60 * 1000) {
         hasWarnedExpirationRef.current = false;
         setIsExpirationWarningOpen(false);
@@ -1194,10 +1239,22 @@ export function JunctionRoom({
         hasWarnedExpirationRef.current = true;
         setIsExpirationWarningOpen(true);
       }
+
+      // Above 90s remaining, UI only displays minutes ("54m left") so quantize updates
+      // to minute boundaries to avoid re-rendering the entire 8k-line room every second.
+      const quantizedDiff =
+        diff > 90 * 1000 ? Math.ceil(diff / 60000) * 60000 : diff;
+      setTimeLeftMs((prev) => (prev === quantizedDiff ? prev : quantizedDiff));
+
+      const nextTickMs = diff > 90 * 1000 ? 15000 : 1000;
+      timeoutId = setTimeout(updateTime, nextTickMs);
     };
+
     updateTime();
-    const interval = setInterval(updateTime, 1000);
-    return () => clearInterval(interval);
+    return () => {
+      cancelled = true;
+      if (timeoutId) clearTimeout(timeoutId);
+    };
   }, [junction?.expiresAt]);
 
   // Formatted duration string for countdown pill
@@ -1311,7 +1368,10 @@ export function JunctionRoom({
 
   useEffect(() => {
     fetchOtherJunctions();
-    const interval = setInterval(fetchOtherJunctions, 15000);
+    const interval = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      fetchOtherJunctions();
+    }, 45000);
     return () => clearInterval(interval);
   }, [fetchOtherJunctions]);
 
@@ -1891,6 +1951,153 @@ export function JunctionRoom({
     broadcastRoomUpdate({
       type: "music_queue_add",
       payload: { track: queuedTrack },
+    });
+  }, [myIdentity, myDisplayName, isLocalIdentity, broadcastRoomUpdate]);
+
+  const handlePlayPlaylist = useCallback((playlist: UserPlaylist, shuffle = false) => {
+    if (!playlist.tracks || playlist.tracks.length === 0) return;
+
+    const currentHolder = musicStateRef.current.auxHolderIdentity;
+    const hasModClearance = isCurrentModerator || isStaff;
+    const isHolder = Boolean(currentHolder && isLocalIdentity(currentHolder));
+    const holderInRoom = isAuxHolderInRoom();
+    const isDJFree = !currentHolder || !holderInRoom;
+
+    if (!isHolder && !isDJFree && !hasModClearance) {
+      return;
+    }
+
+    const orderedTracks = [...playlist.tracks];
+    if (shuffle) {
+      for (let i = orderedTracks.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [orderedTracks[i], orderedTracks[j]] = [orderedTracks[j], orderedTracks[i]];
+      }
+    }
+
+    const [firstTrack, ...restTracks] = orderedTracks;
+    const activeHolderId = isHolder ? currentHolder : myIdentity;
+    const activeHolderName = isHolder ? musicStateRef.current.auxHolderName : myDisplayName;
+
+    const batchLimit = 20;
+    const baseQueue = musicStateRef.current.queue || [];
+    const now = Date.now();
+    const batchQueued: QueuedTrack[] = restTracks.slice(0, batchLimit).map((t, idx) => ({
+      id: t.id,
+      source: t.source,
+      url: t.url,
+      title: t.title,
+      artist: t.artist,
+      thumbnail: t.thumbnail,
+      duration: t.duration,
+      durationFormatted: t.durationFormatted,
+      isLive: t.isLive,
+      queueId: `queue_${now}_${idx}_${Math.random().toString(36).substring(2, 6)}`,
+      addedByIdentity: myIdentity,
+      addedByName: myDisplayName,
+      addedAt: now + idx,
+    }));
+
+    const firstClean: MusicTrack = {
+      id: firstTrack.id,
+      source: firstTrack.source,
+      url: firstTrack.url,
+      title: firstTrack.title,
+      artist: firstTrack.artist,
+      thumbnail: firstTrack.thumbnail,
+      duration: firstTrack.duration,
+      durationFormatted: firstTrack.durationFormatted,
+      isLive: firstTrack.isLive,
+    };
+
+    const nextState: RoomMusicState = {
+      isActive: true,
+      auxHolderIdentity: activeHolderId,
+      auxHolderName: activeHolderName,
+      auxStartedAt: musicStateRef.current.auxStartedAt || now,
+      currentTrack: firstClean,
+      isPlaying: true,
+      seekTime: 0,
+      lastSyncTime: now,
+      queue: [...baseQueue, ...batchQueued],
+    };
+
+    musicStateRef.current = nextState;
+    setMusicState(nextState);
+
+    broadcastRoomUpdate({
+      type: "music_track_change",
+      payload: {
+        track: firstClean,
+        auxHolderIdentity: activeHolderId,
+        auxHolderName: activeHolderName,
+      },
+    });
+
+    if (batchQueued.length > 0) {
+      broadcastRoomUpdate({
+        type: "music_queue_batch_add",
+        payload: { tracks: batchQueued },
+      });
+    }
+
+    // Touch lastPlayedAt silently in background
+    updatePlaylist(playlist.id, { markPlayed: true }).catch(() => {});
+  }, [myIdentity, myDisplayName, isCurrentModerator, isStaff, isLocalIdentity, isAuxHolderInRoom, broadcastRoomUpdate, updatePlaylist]);
+
+  const handleQueuePlaylist = useCallback((playlist: UserPlaylist, shuffle = false) => {
+    if (!playlist.tracks || playlist.tracks.length === 0) return;
+
+    const currentHolder = musicStateRef.current.auxHolderIdentity;
+    const isDJ = Boolean(currentHolder && isLocalIdentity(currentHolder));
+    const currentQueue = musicStateRef.current.queue || [];
+
+    const existingUserCount = currentQueue.filter(
+      (q) => q.addedByIdentity?.toLowerCase().trim() === myIdentity.toLowerCase().trim()
+    ).length;
+
+    const allowedCount = isDJ ? 20 : Math.max(0, 2 - existingUserCount);
+    if (allowedCount <= 0) return;
+
+    const orderedTracks = [...playlist.tracks];
+    if (shuffle) {
+      for (let i = orderedTracks.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [orderedTracks[i], orderedTracks[j]] = [orderedTracks[j], orderedTracks[i]];
+      }
+    }
+
+    const now = Date.now();
+    const batchQueued: QueuedTrack[] = orderedTracks.slice(0, allowedCount).map((t, idx) => ({
+      id: t.id,
+      source: t.source,
+      url: t.url,
+      title: t.title,
+      artist: t.artist,
+      thumbnail: t.thumbnail,
+      duration: t.duration,
+      durationFormatted: t.durationFormatted,
+      isLive: t.isLive,
+      queueId: `queue_${now}_${idx}_${Math.random().toString(36).substring(2, 6)}`,
+      addedByIdentity: myIdentity,
+      addedByName: myDisplayName,
+      addedAt: now + idx,
+    }));
+
+    if (batchQueued.length === 0) return;
+
+    setMusicState((prev) => {
+      const updated = {
+        ...prev,
+        queue: [...(prev.queue || []), ...batchQueued],
+      };
+      musicStateRef.current = updated;
+      return updated;
+    });
+
+    broadcastRoomUpdate({
+      type: "music_queue_batch_add",
+      payload: { tracks: batchQueued },
     });
   }, [myIdentity, myDisplayName, isLocalIdentity, broadcastRoomUpdate]);
 
@@ -3131,6 +3338,35 @@ export function JunctionRoom({
           const updated = {
             ...prev,
             queue: [...currentQueue, payload.track],
+          };
+          musicStateRef.current = updated;
+          return updated;
+        });
+      } else if (type === "music_queue_batch_add" && Array.isArray(payload?.tracks)) {
+        setMusicState((prev) => {
+          const currentQueue = prev.queue || [];
+          const existingIds = new Set(currentQueue.map((q) => q.queueId));
+          const remainingCapacity = Math.max(0, 50 - currentQueue.length);
+          if (remainingCapacity === 0) return prev;
+          const incoming = payload.tracks
+            .slice(0, 20)
+            .filter((t: QueuedTrack) => t?.queueId && t?.id && !existingIds.has(t.queueId))
+            .slice(0, remainingCapacity)
+            .map((t: QueuedTrack) => {
+              const safeUrl =
+                typeof t.url === "string" && t.url.startsWith("https://")
+                  ? t.url
+                  : `https://www.youtube.com/watch?v=${encodeURIComponent(t.id)}`;
+              const safeThumb =
+                typeof t.thumbnail === "string" && t.thumbnail.startsWith("https://")
+                  ? t.thumbnail
+                  : `https://img.youtube.com/vi/${encodeURIComponent(t.id)}/hqdefault.jpg`;
+              return { ...t, url: safeUrl, thumbnail: safeThumb };
+            });
+          if (incoming.length === 0) return prev;
+          const updated = {
+            ...prev,
+            queue: [...currentQueue, ...incoming],
           };
           musicStateRef.current = updated;
           return updated;
@@ -5239,6 +5475,8 @@ export function JunctionRoom({
           audio={!isMuted && !isMutedByMod && !isDeafened}
           video={false}
           options={{
+            dynacast: true,
+            adaptiveStream: false,
             audioCaptureDefaults: {
               noiseSuppression: true,
               echoCancellation: true,
@@ -5259,7 +5497,7 @@ export function JunctionRoom({
             localParticipantData={myParticipant}
             onMessage={onRoomMessage}
             publishRef={liveKitPublishRef}
-            onSpeakingChange={setActiveSpeakers}
+            onSpeakingChange={handleActiveSpeakersChange}
             onParticipantSync={pollJunction}
             onRemoteParticipantsChange={setLiveKitRemoteParticipants}
             onParticipantLeave={handleParticipantLeave}
@@ -5501,7 +5739,7 @@ export function JunctionRoom({
                 onPointerDown={(e) => e.stopPropagation()}
                 onClick={(e) => {
                   e.stopPropagation();
-                  handleOpenMusicModal(musicState.isActive ? "queue" : "youtube");
+                  handleOpenMusicModal();
                 }}
                 className={`w-8 h-8 rounded-full flex items-center justify-center transition-all active:scale-90 cursor-pointer relative ${musicState.isActive
                   ? "bg-indigo-600 text-white shadow-[0_0_12px_rgba(99,102,241,0.6)] ring-1 ring-indigo-400/70"
@@ -6026,7 +6264,7 @@ export function JunctionRoom({
                 {/* Music Mode Trigger Button */}
                 <button
                   type="button"
-                  onClick={() => handleOpenMusicModal(musicState.isActive ? "queue" : "youtube")}
+                  onClick={() => handleOpenMusicModal()}
                   className={`w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center transition-all cursor-pointer shadow-sm shrink-0 active:scale-95 relative ${musicState.isActive
                     ? "bg-indigo-600 text-white border border-indigo-400/50 shadow-[0_0_15px_rgba(99,102,241,0.5)]"
                     : "bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white border border-white/10"
@@ -6107,7 +6345,7 @@ export function JunctionRoom({
                   {/* Music DJ button */}
                   <button
                     type="button"
-                    onClick={() => handleOpenMusicModal(musicState.isActive ? "queue" : "youtube")}
+                    onClick={() => handleOpenMusicModal()}
                     className={`w-8 h-8 rounded-full flex items-center justify-center transition-all cursor-pointer shadow-sm shrink-0 active:scale-95 relative ${musicState.isActive
                       ? "bg-indigo-600 text-white border border-indigo-400/50 shadow-[0_0_15px_rgba(99,102,241,0.5)]"
                       : "bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white border border-white/10"
@@ -6306,8 +6544,10 @@ export function JunctionRoom({
               isExpanded={isMusicExpanded}
               isDeafened={isDeafened}
               isRoomMinimized={isMinimized}
-              onToggleExpand={() => setIsMusicExpanded((prev) => !prev)}
+              isRegistered={isRegistered}
+              onToggleExpand={handleToggleMusicExpand}
               onOpenMusicModal={handleOpenMusicModal}
+              onSaveTrack={handleRequestSaveTrack}
               onTogglePlayback={handleToggleMusicPlayback}
               onSeek={handleSeekMusic}
               onReleaseAux={handleReleaseAux}
@@ -6384,27 +6624,29 @@ export function JunctionRoom({
                         <div
                           key={participant.identity || participant.username || participant.id || `seat-${index}`}
                           style={cardThemeStyle}
-                          className={`relative min-w-0 rounded-2xl sm:rounded-[1.4rem] flex flex-col justify-between items-center text-center transition-all duration-300 border overflow-hidden backdrop-blur-xl group/card shadow-[0_12px_32px_-8px_rgba(0,0,0,0.6)] ${participantCount === 1
+                          className={`relative min-w-0 rounded-2xl sm:rounded-[1.4rem] flex flex-col justify-between items-center text-center transition-colors duration-200 border overflow-hidden sm:backdrop-blur-xl group/card shadow-[0_10px_28px_-8px_rgba(0,0,0,0.6)] ${participantCount === 1
                             ? "p-3.5 sm:p-4.5 w-[220px] xs:w-[240px] sm:w-[260px] min-h-[195px] sm:min-h-[225px]"
                             : `p-2 sm:p-4 w-full sm:w-[220px] md:w-[235px] max-w-[250px] min-h-[170px] sm:min-h-[215px] ${participantCount % 2 === 1 && index === participantCount - 1
                               ? "col-span-2 max-w-[180px] xs:max-w-[220px] justify-self-center"
                               : ""
                             }`
                             } ${participantRole === "super_admin"
-                              ? "ring-1.5 ring-amber-400/80 shadow-[0_0_25px_rgba(245,158,11,0.25)]"
+                              ? "ring-1.5 ring-amber-400/80 shadow-[0_0_20px_rgba(245,158,11,0.22)]"
                               : participantRole === "admin"
-                                ? "ring-1.5 ring-rose-400/80 shadow-[0_0_25px_rgba(244,63,94,0.25)]"
+                                ? "ring-1.5 ring-rose-400/80 shadow-[0_0_20px_rgba(244,63,94,0.22)]"
                                 : participantRole === "manager"
-                                  ? "ring-1.5 ring-cyan-400/80 shadow-[0_0_25px_rgba(6,182,212,0.25)]"
+                                  ? "ring-1.5 ring-cyan-400/80 shadow-[0_0_20px_rgba(6,182,212,0.22)]"
                                   : speaking
-                                    ? "ring-2 ring-emerald-400/90 shadow-[0_0_25px_rgba(52,211,153,0.35)]"
+                                    ? "ring-2 ring-emerald-400/90 shadow-[0_0_18px_rgba(52,211,153,0.3)]"
                                     : "border-white/10 hover:border-white/20"
                             }`}
                         >
-                          {/* Ambient Card Backlight Glow */}
+                          {/* Lightweight Ambient Card Backlight (zero GPU blur pass) */}
                           <div
-                            className="absolute -top-10 -right-10 w-32 h-32 rounded-full blur-2xl opacity-30 pointer-events-none"
-                            style={{ backgroundColor: activeCardBg.includes("gradient") ? "#6366F1" : activeCardBg }}
+                            className="absolute -top-10 -right-10 w-36 h-36 rounded-full opacity-25 pointer-events-none"
+                            style={{
+                              background: `radial-gradient(circle, ${activeCardBg.includes("gradient") ? "#6366F1" : activeCardBg} 0%, transparent 70%)`,
+                            }}
                           />
 
                           {/* Top Hairline Light Reflection */}
@@ -6413,7 +6655,7 @@ export function JunctionRoom({
                           {/* Top Card Header */}
                           <div className="w-full flex items-center justify-between gap-1 z-10 min-h-[22px]">
                             <div className="flex items-center gap-1 shrink-0">
-                              <div className="px-2 py-0.5 rounded-full bg-black/40 backdrop-blur-md border border-white/10 text-[9px] sm:text-[10px] font-mono font-medium text-slate-300 shadow-xs flex items-center gap-1.5 shrink-0">
+                              <div className="px-2 py-0.5 rounded-full bg-black/50 border border-white/10 text-[9px] sm:text-[10px] font-mono font-medium text-slate-300 shadow-xs flex items-center gap-1.5 shrink-0">
                                 <span className="w-1.5 h-1.5 rounded-full bg-indigo-400" />
                                 <span>#{index + 1}</span>
                               </div>
@@ -6422,7 +6664,7 @@ export function JunctionRoom({
                               {isListeningToMusic && (
                                 isParticipantAuxHolder ? (
                                   <span
-                                    className="h-5 px-1.5 rounded-full bg-indigo-500/25 border border-indigo-400/40 text-indigo-300 text-[9px] font-bold flex items-center gap-1 shadow-xs backdrop-blur-md shrink-0 animate-pulse"
+                                    className="h-5 px-1.5 rounded-full bg-indigo-500/25 border border-indigo-400/40 text-indigo-300 text-[9px] font-bold flex items-center gap-1 shadow-xs shrink-0"
                                     title={`AUX DJ — Playing: ${musicState.currentTrack?.title || "Music"}`}
                                   >
                                     <Headphones size={10} className="text-indigo-400" />
@@ -6430,10 +6672,10 @@ export function JunctionRoom({
                                   </span>
                                 ) : (
                                   <span
-                                    className="w-5 h-5 rounded-full bg-indigo-500/20 border border-indigo-400/30 text-indigo-300 flex items-center justify-center shadow-xs backdrop-blur-md shrink-0"
+                                    className="w-5 h-5 rounded-full bg-indigo-500/20 border border-indigo-400/30 text-indigo-300 flex items-center justify-center shadow-xs shrink-0"
                                     title={`Listening to ${musicState.currentTrack?.title || "Music"}`}
                                   >
-                                    <Headphones size={10} className="text-indigo-300 animate-pulse" />
+                                    <Headphones size={10} className="text-indigo-300" />
                                   </span>
                                 )
                               )}
@@ -6443,7 +6685,7 @@ export function JunctionRoom({
                                 if (isTargetBlocked) {
                                   return (
                                     <span
-                                      className="px-1.5 py-0.5 rounded-full bg-rose-500/25 text-rose-300 border border-rose-500/40 text-[8px] sm:text-[9px] font-bold flex items-center gap-1 backdrop-blur-md shadow-xs"
+                                      className="px-1.5 py-0.5 rounded-full bg-rose-500/25 text-rose-300 border border-rose-500/40 text-[8px] sm:text-[9px] font-bold flex items-center gap-1 shadow-xs"
                                       title="Blocked inside room — voice, chat, and reactions are muted"
                                     >
                                       <UserX size={9} className="text-rose-400" />
@@ -6455,7 +6697,7 @@ export function JunctionRoom({
                                 if (vol === 0) {
                                   return (
                                     <span
-                                      className="px-1.5 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/30 text-[8px] sm:text-[9px] font-bold flex items-center gap-0.5 backdrop-blur-md"
+                                      className="px-1.5 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/30 text-[8px] sm:text-[9px] font-bold flex items-center gap-0.5"
                                       title="You muted this user"
                                     >
                                       <VolumeX size={9} />
@@ -6468,12 +6710,12 @@ export function JunctionRoom({
 
                             <div className="flex items-center gap-1.5 shrink-0 justify-end">
                               {isPrivateRoom && isParticipantHost(participant) && (
-                                <span className="w-5 h-5 rounded-full bg-amber-500/20 border border-amber-400/40 text-amber-300 flex items-center justify-center shadow-xs backdrop-blur-md shrink-0" title="Room Host">
+                                <span className="w-5 h-5 rounded-full bg-amber-500/20 border border-amber-400/40 text-amber-300 flex items-center justify-center shadow-xs shrink-0" title="Room Host">
                                   <Shield size={11} className="fill-amber-400/40 text-amber-400" />
                                 </span>
                               )}
                               {isLocal ? (
-                                <span className="px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/35 text-[8px] sm:text-[9px] font-extrabold tracking-wider shrink-0 backdrop-blur-md shadow-xs uppercase">
+                                <span className="px-2 py-0.5 rounded-full bg-indigo-500/25 text-indigo-300 border border-indigo-500/35 text-[8px] sm:text-[9px] font-extrabold tracking-wider shrink-0 shadow-xs uppercase">
                                   YOU
                                 </span>
                               ) : (
@@ -6521,9 +6763,9 @@ export function JunctionRoom({
                                     });
                                     setActiveModMenuParticipant(targetActionId);
                                   }}
-                                  className={`p-1 sm:p-1.5 rounded-lg border backdrop-blur-md transition-all active:scale-95 cursor-pointer shrink-0 touch-manipulation ${menuAnchor?.participantIdentity?.toLowerCase() === (participant.identity || participant.id || participant.username || "").toLowerCase()
+                                  className={`p-1 sm:p-1.5 rounded-lg border transition-all active:scale-95 cursor-pointer shrink-0 touch-manipulation ${menuAnchor?.participantIdentity?.toLowerCase() === (participant.identity || participant.id || participant.username || "").toLowerCase()
                                     ? "bg-indigo-600 text-white border-indigo-400 shadow-md"
-                                    : "text-slate-400 hover:text-white bg-black/30 hover:bg-black/50 border-white/10"
+                                    : "text-slate-400 hover:text-white bg-black/40 hover:bg-black/60 border-white/10"
                                     }`}
                                   title={`Participant Actions for ${participant.name}`}
                                 >
@@ -6535,8 +6777,8 @@ export function JunctionRoom({
 
                           {/* Center Squircle Avatar */}
                           <div
-                            className={`relative shrink-0 my-1.5 sm:my-3 cursor-pointer transition-all duration-300 hover:scale-105 active:scale-95 group rounded-2xl sm:rounded-[1.4rem] ${speaking
-                              ? "ring-2.5 ring-emerald-400 ring-offset-2 ring-offset-[#0E1017] shadow-[0_0_24px_rgba(52,211,153,0.45)] animate-pulse"
+                            className={`relative shrink-0 my-1.5 sm:my-3 cursor-pointer transition-transform duration-200 hover:scale-105 active:scale-95 group rounded-2xl sm:rounded-[1.4rem] ${speaking
+                              ? "ring-2.5 ring-emerald-400 ring-offset-2 ring-offset-[#0E1017] shadow-[0_0_20px_rgba(52,211,153,0.4)]"
                               : "ring-1.5 ring-white/15 shadow-xl hover:ring-white/30"
                               }`}
                             onClick={() => {
@@ -6636,7 +6878,7 @@ export function JunctionRoom({
                             {/* Fixed Height Soundwave Bar or Status Pill */}
                             <div className="h-5 flex items-center justify-center mt-0.5">
                               {speaking ? (
-                                <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-500/30 backdrop-blur-md shadow-xs">
+                                <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-500/30 shadow-xs">
                                   <div className="flex items-center gap-0.5 h-2">
                                     <span className="w-0.5 bg-emerald-300 rounded-full soundwave-bar-1" />
                                     <span className="w-0.5 bg-emerald-300 rounded-full soundwave-bar-2" />
@@ -6648,17 +6890,17 @@ export function JunctionRoom({
                                   </span>
                                 </div>
                               ) : participant.isMutedByMod ? (
-                                <span className="px-2 py-0.5 rounded-full bg-rose-500/15 border border-rose-500/30 text-[9px] text-rose-300 font-semibold backdrop-blur-md">
+                                <span className="px-2 py-0.5 rounded-full bg-rose-500/15 border border-rose-500/30 text-[9px] text-rose-300 font-semibold">
                                   Mod Muted
                                 </span>
                               ) : muted ? (
-                                <span className="px-2 py-0.5 rounded-full bg-black/40 border border-white/10 text-[9px] text-slate-400 font-medium backdrop-blur-md flex items-center gap-1">
+                                <span className="px-2 py-0.5 rounded-full bg-black/50 border border-white/10 text-[9px] text-slate-400 font-medium flex items-center gap-1">
                                   <MicOff size={9} className="text-rose-400" />
                                   <span>Muted</span>
                                 </span>
                               ) : (
-                                <span className="px-2 py-0.5 rounded-full bg-black/40 border border-white/10 text-[9px] text-slate-300/80 font-medium backdrop-blur-md flex items-center gap-1">
-                                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400/80 animate-pulse" />
+                                <span className="px-2 py-0.5 rounded-full bg-black/50 border border-white/10 text-[9px] text-slate-300/80 font-medium flex items-center gap-1">
+                                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400/80" />
                                   <span>Listening</span>
                                 </span>
                               )}
@@ -7483,7 +7725,7 @@ export function JunctionRoom({
             </div>
           )}
 
-          <div className="pointer-events-auto p-1 sm:p-2 px-2 sm:px-4 rounded-full bg-[#0E0F17]/90 backdrop-blur-3xl border border-white/15 shadow-[0_16px_50px_rgba(0,0,0,0.85),inset_0_1px_1px_rgba(255,255,255,0.18)] flex items-center gap-1.5 sm:gap-3 max-w-[98vw] overflow-x-auto [&::-webkit-scrollbar]:hidden">
+          <div className="pointer-events-auto p-1 sm:p-2 px-2 sm:px-4 rounded-full bg-[#0E0F17]/95 sm:bg-[#0E0F17]/90 sm:backdrop-blur-3xl border border-white/15 shadow-[0_16px_50px_rgba(0,0,0,0.85),inset_0_1px_1px_rgba(255,255,255,0.18)] flex items-center gap-1.5 sm:gap-3 max-w-[98vw] overflow-x-auto no-scrollbar">
             {/* Mute / Unmute Mic (Hero Circular Voice Call Button) */}
             <button
               onClick={handleToggleMic}
@@ -7492,7 +7734,7 @@ export function JunctionRoom({
                 ? "bg-rose-950/80 text-rose-400 border border-rose-800/80 cursor-not-allowed opacity-80"
                 : isMuted
                   ? "bg-gradient-to-tr from-rose-600 to-rose-500 hover:from-rose-500 hover:to-rose-400 text-white shadow-[0_4px_18px_rgba(244,63,94,0.45)] ring-2 ring-rose-400/30"
-                  : "bg-gradient-to-tr from-emerald-500 to-teal-400 hover:from-emerald-400 text-white shadow-[0_4px_20px_rgba(16,185,129,0.5)] ring-2 ring-emerald-400/40 animate-[pulse_2s_cubic-bezier(0.4,0,0.6,1)_infinite]"
+                  : "bg-gradient-to-tr from-emerald-500 to-teal-400 hover:from-emerald-400 text-white shadow-[0_4px_20px_rgba(16,185,129,0.5)] ring-2 ring-emerald-400/40"
                 }`}
               title={isMutedByMod ? "Muted by Moderation" : isMuted ? "Unmute Mic" : "Mute Mic"}
             >
@@ -7504,7 +7746,7 @@ export function JunctionRoom({
               onClick={() => setIsDeafened(!isDeafened)}
               className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition-all duration-200 hover:scale-105 active:scale-90 cursor-pointer ${isDeafened
                 ? "bg-rose-600 text-white shadow-[0_4px_16px_rgba(244,63,94,0.45)] ring-2 ring-rose-400/30"
-                : "bg-white/10 hover:bg-white/20 text-slate-200 hover:text-white border border-white/10 backdrop-blur-md"
+                : "bg-white/10 hover:bg-white/20 text-slate-200 hover:text-white border border-white/10"
                 }`}
               title={isDeafened ? "Undeafen Audio" : "Deafen Audio"}
             >
@@ -7519,7 +7761,7 @@ export function JunctionRoom({
               onClick={() => setIsReactionsOpen(!isReactionsOpen)}
               className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition-all duration-200 hover:scale-105 active:scale-90 cursor-pointer ${isReactionsOpen
                 ? "bg-indigo-600 text-white shadow-[0_4px_16px_rgba(99,102,241,0.5)] ring-2 ring-indigo-400/40"
-                : "bg-white/10 hover:bg-white/20 text-slate-200 hover:text-white border border-white/10 backdrop-blur-md"
+                : "bg-white/10 hover:bg-white/20 text-slate-200 hover:text-white border border-white/10"
                 }`}
               title="Reactions (Friends & Close Friends)"
             >
@@ -7539,7 +7781,7 @@ export function JunctionRoom({
               }}
               className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition-all duration-200 hover:scale-105 active:scale-90 cursor-pointer relative ${isChatOpen && rightPanelTab === "chat"
                 ? "bg-indigo-600 text-white shadow-[0_4px_16px_rgba(99,102,241,0.5)] ring-2 ring-indigo-400/40"
-                : "bg-white/10 hover:bg-white/20 text-slate-200 hover:text-white border border-white/10 backdrop-blur-md"
+                : "bg-white/10 hover:bg-white/20 text-slate-200 hover:text-white border border-white/10"
                 }`}
               title={showInRoomPopups ? "Room Chat (Show msgs active)" : "Room Chat (Not show msgs)"}
             >
@@ -7562,7 +7804,7 @@ export function JunctionRoom({
               }}
               className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center transition-all duration-200 hover:scale-105 active:scale-90 cursor-pointer relative ${isChatOpen && rightPanelTab === "junctions"
                 ? "bg-indigo-600 text-white shadow-[0_4px_16px_rgba(99,102,241,0.5)] ring-2 ring-indigo-400/40"
-                : "bg-white/10 hover:bg-white/20 text-slate-200 hover:text-white border border-white/10 backdrop-blur-md"
+                : "bg-white/10 hover:bg-white/20 text-slate-200 hover:text-white border border-white/10"
                 }`}
               title="Switch Junction"
             >
@@ -8387,6 +8629,31 @@ export function JunctionRoom({
         onRemoveFromQueue={handleRemoveFromQueue}
         onPlayQueuedTrack={handlePlayQueuedTrack}
         initialTab={musicModalInitialTab}
+        isRegistered={isRegistered}
+        playlists={userPlaylists}
+        isLoadingPlaylists={isLoadingPlaylists}
+        onPlayPlaylist={handlePlayPlaylist}
+        onQueuePlaylist={handleQueuePlaylist}
+        onSaveTrack={(track) => setSaveModalTrack(track)}
+      />
+
+      {/* Save Any Playing / Queued / Searched Song to Personal Playlist */}
+      <SaveToPlaylistModal
+        isOpen={Boolean(saveModalTrack)}
+        track={saveModalTrack}
+        playlists={userPlaylists}
+        isLoadingPlaylists={isLoadingPlaylists}
+        onClose={() => setSaveModalTrack(null)}
+        onSaveToPlaylist={async (playlistId, track) => {
+          await addTracksToPlaylist(playlistId, [track]);
+        }}
+        onRemoveFromPlaylist={async (playlistId, videoId) => {
+          await removeTrackFromPlaylist(playlistId, { videoId });
+        }}
+        onCreatePlaylistAndSave={async (name, track) => {
+          const created = await createPlaylist({ name });
+          await addTracksToPlaylist(created.id, [track]);
+        }}
       />
     </>
   );

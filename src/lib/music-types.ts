@@ -43,9 +43,42 @@ export type MusicDataPacket =
   | { type: 'music_stop'; payload?: { senderIdentity?: string } }
   | { type: 'music_sync_heartbeat'; payload: { seekTime: number; isPlaying: boolean; timestamp: number } }
   | { type: 'music_queue_add'; payload: { track: QueuedTrack } }
+  | { type: 'music_queue_batch_add'; payload: { tracks: QueuedTrack[] } }
   | { type: 'music_queue_remove'; payload: { queueId: string; senderIdentity: string } }
   | { type: 'music_queue_play'; payload: { queueId: string; track: MusicTrack; senderIdentity: string } }
   | { type: 'music_queue_clear'; payload: { senderIdentity: string } };
+
+export interface UserPlaylistTrack extends MusicTrack {
+  trackId: string;
+  playlistId: string;
+  position: number;
+  addedAt: string;
+}
+
+export interface UserPlaylist {
+  id: string;
+  userId: string;
+  name: string;
+  description: string;
+  isPublic: boolean;
+  lastPlayedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  tracks: UserPlaylistTrack[];
+}
+
+export const MAX_PLAYLISTS_PER_USER = 20;
+export const MAX_TRACKS_PER_PLAYLIST = 50;
+
+/**
+ * Helper to parse a YouTube playlist URL or list ID
+ */
+export function extractYouTubePlaylistId(urlOrId: string): string | null {
+  if (!urlOrId) return null;
+  const clean = urlOrId.trim();
+  const match = clean.match(/[?&]list=([a-zA-Z0-9_-]{10,})/);
+  return match ? match[1] : null;
+}
 
 /**
  * Helper to parse any YouTube URL or string into an embeddable video ID

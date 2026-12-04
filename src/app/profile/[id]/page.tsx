@@ -15,10 +15,13 @@ import { AccountSecurityCard } from "@/components/profile/AccountSecurityCard";
 import { CardCustomizer } from "@/components/profile/CardCustomizer";
 import { ProfileHeroCard } from "@/components/profile/ProfileHeroCard";
 import { ProfileOverviewTab } from "@/components/profile/ProfileOverviewTab";
+import { ProfilePlaylistsTab } from "@/components/profile/ProfilePlaylistsTab";
 import { AvatarSelectorModal } from "@/components/profile/AvatarSelectorModal";
 import { BlockUserModal } from "@/components/profile/BlockUserModal";
 import { ProfileSkeleton } from "@/components/profile/ProfileSkeleton";
 import { ProfileToast, ProfileToastState } from "@/components/profile/ProfileToast";
+import { UserAvatar } from "@/components/ui/UserAvatar";
+import { isImageAvatarUrl } from "@/lib/profile-constants";
 import { socialService } from "@/lib/social-service";
 import { stripExifAndSanitizeImage } from "@/lib/image-privacy";
 import { ProfileRecord, isProfileUuid } from "@/lib/profile-constants";
@@ -27,6 +30,7 @@ import {
   Ban,
   CheckCheck,
   Copy,
+  ListMusic,
   MoreVertical,
   Palette,
   Shield,
@@ -35,7 +39,7 @@ import {
   User,
 } from "lucide-react";
 
-type SettingsTab = "profile" | "theme" | "security";
+type SettingsTab = "profile" | "playlists" | "theme" | "security";
 
 export default function ProfilePage({ params: propParams }: { params?: { id: string } }) {
   const router = useRouter();
@@ -118,7 +122,9 @@ export default function ProfilePage({ params: propParams }: { params?: { id: str
   // Sync tab with URL search param changes and validate permissions
   useEffect(() => {
     const paramTab = searchParams?.get("tab");
-    if (paramTab === "theme" && isOwner) {
+    if (paramTab === "playlists") {
+      setActiveTab("playlists");
+    } else if (paramTab === "theme" && isOwner) {
       setActiveTab("theme");
     } else if (paramTab === "security" && isOwner && isRegistered) {
       setActiveTab("security");
@@ -854,9 +860,16 @@ export default function ProfilePage({ params: propParams }: { params?: { id: str
     );
   }
 
+  const isProfileRegistered = !profile.isGuestProfile;
+  const canViewPlaylistsTab =
+    isOwner || (isProfileRegistered && !hasBlockedMe && !isBlockedByMe);
+
   const TABS = [
     { id: "profile", label: "Overview", mobileLabel: "Overview", icon: User },
-    ...(isOwner ? [{ id: "theme", label: "Voice Card Theme", mobileLabel: "Card Theme", icon: Palette }] : []),
+    ...(canViewPlaylistsTab
+      ? [{ id: "playlists", label: "Playlists", mobileLabel: "Playlists", icon: ListMusic }]
+      : []),
+    ...(isOwner ? [{ id: "theme", label: "Voice Card Theme", mobileLabel: "Theme", icon: Palette }] : []),
     ...(isOwner && isRegistered ? [{ id: "security", label: "Security", mobileLabel: "Security", icon: Shield }] : []),
   ];
 
@@ -962,9 +975,52 @@ export default function ProfilePage({ params: propParams }: { params?: { id: str
         />
 
         {/* 2-COLUMN SPLIT DASHBOARD LAYOUT */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-start">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-6 lg:gap-8 items-start">
+          {/* MOBILE COMPACT HEADER WHEN NOT ON OVERVIEW TAB */}
+          {activeTab !== "profile" && (
+            <div className="lg:hidden flex items-center justify-between gap-3 p-3 rounded-2xl bg-[#12131A]/95 border border-white/10 shadow-lg backdrop-blur-xl">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-10 h-10 rounded-full overflow-hidden border border-white/15 bg-indigo-900/40 shrink-0">
+                  {isImageAvatarUrl(profile.avatar) ? (
+                    <img
+                      src={profile.avatar}
+                      alt={profile.display_name || profile.username}
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <UserAvatar
+                      avatar={profile.avatar || "sparkles"}
+                      color="#6366F1"
+                      size="sm"
+                      className="!w-full !h-full !rounded-full"
+                    />
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-white truncate">
+                    {profile.display_name || profile.username}
+                  </p>
+                  <p className="text-[11px] text-indigo-300/80 truncate">
+                    @{profile.username}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleSwitchTab("profile")}
+                className="px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] font-semibold text-slate-300 shrink-0 cursor-pointer"
+              >
+                Full Profile
+              </button>
+            </div>
+          )}
+
           {/* LEFT SIDEBAR: PROFILE HERO CARD */}
-          <div className="lg:col-span-4 xl:col-span-4 space-y-6 lg:sticky lg:top-24">
+          <div
+            className={`lg:col-span-4 xl:col-span-4 space-y-6 lg:sticky lg:top-24 ${
+              activeTab !== "profile" ? "hidden lg:block" : ""
+            }`}
+          >
             <ProfileHeroCard
               profile={profile}
               isOwner={isOwner}
@@ -999,11 +1055,17 @@ export default function ProfilePage({ params: propParams }: { params?: { id: str
           </div>
 
           {/* RIGHT MAIN CONTENT AREA: TABBED CONTROLS */}
-          <div className="lg:col-span-8 xl:col-span-8 space-y-6">
+          <div className="lg:col-span-8 xl:col-span-8 space-y-4 sm:space-y-6">
             {/* TAB NAVIGATION BAR */}
             <div
-              className={`bg-[#12131A]/95 border border-white/10 rounded-2xl p-1.5 grid gap-1.5 shadow-xl backdrop-blur-xl ${
-                TABS.length === 3 ? "grid-cols-3" : TABS.length === 2 ? "grid-cols-2" : "grid-cols-1"
+              className={`sticky top-2 lg:static z-30 bg-[#12131A]/95 border border-white/10 rounded-2xl p-1 sm:p-1.5 grid gap-1 sm:gap-1.5 shadow-xl backdrop-blur-xl ${
+                TABS.length >= 4
+                  ? "grid-cols-4"
+                  : TABS.length === 3
+                    ? "grid-cols-3"
+                    : TABS.length === 2
+                      ? "grid-cols-2"
+                      : "grid-cols-1"
               }`}
             >
               {TABS.map((tab) => {
@@ -1015,15 +1077,17 @@ export default function ProfilePage({ params: propParams }: { params?: { id: str
                     key={tab.id}
                     type="button"
                     onClick={() => handleSwitchTab(tab.id as SettingsTab)}
-                    className={`min-h-[44px] h-11 flex items-center justify-center gap-1.5 sm:gap-2 px-2 sm:px-4 rounded-xl font-semibold text-xs sm:text-sm transition-all cursor-pointer ${
+                    className={`min-h-[48px] sm:min-h-[44px] sm:h-11 flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-2 px-1.5 sm:px-4 py-1.5 sm:py-0 rounded-xl font-semibold text-xs sm:text-sm transition-all cursor-pointer min-w-0 ${
                       isActive
                         ? "bg-indigo-600 text-white shadow-lg shadow-indigo-600/30 border border-indigo-500/40"
                         : "text-slate-400 hover:text-white hover:bg-white/5"
                     }`}
                   >
                     <Icon size={16} className={`shrink-0 ${isActive ? "text-white" : "text-slate-400"}`} />
-                    <span className="hidden sm:inline">{tab.label}</span>
-                    <span className="sm:hidden text-[11px] truncate">{tab.mobileLabel}</span>
+                    <span className="hidden sm:inline truncate">{tab.label}</span>
+                    <span className="sm:hidden text-[10px] leading-tight truncate max-w-full">
+                      {tab.mobileLabel}
+                    </span>
                   </button>
                 );
               })}
@@ -1052,6 +1116,25 @@ export default function ProfilePage({ params: propParams }: { params?: { id: str
                     onSwitchTab={handleSwitchTab}
                     onLogout={handleLogout}
                     onOpenDeleteModal={() => setIsDeleteModalOpen(true)}
+                  />
+                </motion.div>
+              )}
+
+              {activeTab === "playlists" && canViewPlaylistsTab && (
+                <motion.div
+                  key="tab-playlists"
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -4 }}
+                  transition={{ duration: 0.16 }}
+                >
+                  <ProfilePlaylistsTab
+                    profileId={profile.id}
+                    profileName={profile.display_name || profile.username}
+                    isOwner={isOwner}
+                    isProfileRegistered={isProfileRegistered}
+                    isViewerRegistered={isRegistered}
+                    onShowToast={showToast}
                   />
                 </motion.div>
               )}

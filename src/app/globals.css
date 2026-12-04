@@ -76,6 +76,14 @@
   border: 1px solid var(--pill-border);
 }
 
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
 /* Speaking Aura Animations */
 .speaking-ring {
   box-shadow: 0 0 0 2px #10B981, 0 0 10px rgba(16, 185, 129, 0.2);

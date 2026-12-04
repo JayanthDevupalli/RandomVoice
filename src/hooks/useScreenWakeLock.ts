@@ -41,12 +41,13 @@ export function useScreenWakeLock(enabled: boolean = true) {
         });
         return;
       } catch (err: any) {
-        // NotAllowedError is thrown if battery saver is enabled or low power mode
+        // NotAllowedError is thrown if battery saver / low power mode is enabled — do NOT spawn a video decoder fallback in that case.
         console.warn("Screen Wake Lock request notice:", err?.message || err);
+        return;
       }
     }
 
-    // 2. Fallback for older mobile browsers / WebViews: Tiny invisible looping video
+    // 2. Fallback ONLY for legacy browsers without WakeLock API: Tiny invisible looping video
     try {
       if (!fallbackVideoRef.current) {
         const video = document.createElement("video");
