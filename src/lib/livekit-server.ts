@@ -87,6 +87,41 @@ export async function muteLiveKitParticipant(room: string, identity: string, mut
 }
 
 /**
+ * Server-side update a live participant's metadata in a LiveKit room
+ * without disconnecting or requiring them to rejoin.
+ */
+export async function updateLiveKitParticipantMetadata(
+  room: string,
+  identity: string,
+  metadataUpdates: Record<string, unknown>
+): Promise<boolean> {
+  try {
+    const svc = getLiveKitRoomService();
+    if (!svc) return false;
+    const participant = await withTimeout(svc.getParticipant(room, identity), LIVEKIT_API_TIMEOUT_MS);
+    let currentMeta: Record<string, unknown> = {};
+    if (participant?.metadata) {
+      try {
+        currentMeta = JSON.parse(participant.metadata);
+      } catch {}
+    }
+    const mergedMeta = JSON.stringify({
+      ...currentMeta,
+      ...metadataUpdates,
+    });
+    const nextName =
+      typeof metadataUpdates.displayName === "string" && metadataUpdates.displayName.trim()
+        ? metadataUpdates.displayName.trim()
+        : participant?.name;
+    await withTimeout(svc.updateParticipant(room, identity, mergedMeta, undefined, nextName), LIVEKIT_API_TIMEOUT_MS);
+    return true;
+  } catch (err: any) {
+    console.warn(`[LiveKit Server] Could not update metadata for "${identity}" in "${room}":`, err?.message || err);
+    return false;
+  }
+}
+
+/**
  * Fetch the set of lowercase identities actively connected in a LiveKit room.
  * Returns:
  * - Set of identities currently present in the LiveKit room.

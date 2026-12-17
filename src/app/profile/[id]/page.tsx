@@ -18,6 +18,7 @@ import { ProfileOverviewTab } from "@/components/profile/ProfileOverviewTab";
 import { ProfilePlaylistsTab } from "@/components/profile/ProfilePlaylistsTab";
 import { AvatarSelectorModal } from "@/components/profile/AvatarSelectorModal";
 import { BlockUserModal } from "@/components/profile/BlockUserModal";
+import { ChangeUsernameModal } from "@/components/profile/ChangeUsernameModal";
 import { ProfileSkeleton } from "@/components/profile/ProfileSkeleton";
 import { ProfileToast, ProfileToastState } from "@/components/profile/ProfileToast";
 import { UserAvatar } from "@/components/ui/UserAvatar";
@@ -63,6 +64,7 @@ export default function ProfilePage({ params: propParams }: { params?: { id: str
   const [connectionsModalMode, setConnectionsModalMode] = useState<"followers" | "following" | "requests" | null>(null);
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
   const [isDeletingAccount, setIsDeletingAccount] = useState(false);
+  const [isChangeUsernameOpen, setIsChangeUsernameOpen] = useState(false);
 
   // Connection status with target user if not owner
   const [isFollowing, setIsFollowing] = useState(false);
@@ -96,6 +98,24 @@ export default function ProfilePage({ params: propParams }: { params?: { id: str
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     toastTimerRef.current = setTimeout(() => setToast(null), 3500);
   }, []);
+
+  const syncActiveRoomProfile = useCallback(async () => {
+    if (!isRegistered) return;
+    try {
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
+      if (!session?.access_token) return;
+      await fetch("/api/account/sync-room-profile", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({}),
+      });
+    } catch {}
+  }, [isRegistered]);
 
   useEffect(() => {
     return () => {
@@ -598,6 +618,7 @@ export default function ProfilePage({ params: propParams }: { params?: { id: str
         );
       }
       if (refreshUser) refreshUser();
+      syncActiveRoomProfile();
       showToast("success", "Profile details updated.");
       return true;
     } catch (err) {
@@ -696,6 +717,7 @@ export default function ProfilePage({ params: propParams }: { params?: { id: str
         );
       }
       if (refreshUser) refreshUser();
+      syncActiveRoomProfile();
       showToast("success", "Avatar icon updated.");
     } catch (err) {
       console.error("Failed to update vector avatar:", err);
@@ -758,6 +780,7 @@ export default function ProfilePage({ params: propParams }: { params?: { id: str
         );
       }
       if (refreshUser) refreshUser();
+      syncActiveRoomProfile();
       showToast("success", "Profile picture updated.");
     } catch (err: any) {
       console.error("Upload failed", err);
@@ -828,6 +851,16 @@ export default function ProfilePage({ params: propParams }: { params?: { id: str
           card_bg_color: cardBgColor,
           social_links: updatedSocialLinks,
         });
+
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(
+            new CustomEvent("yapclub_profile_updated", {
+              detail: { cardBgColor },
+            })
+          );
+        }
+        if (refreshUser) refreshUser();
+        syncActiveRoomProfile();
       } else if (guest) {
         updateGuest({ cardBgColor });
         setProfile({
@@ -883,9 +916,9 @@ export default function ProfilePage({ params: propParams }: { params?: { id: str
     <div className="min-h-screen bg-background flex flex-col text-slate-200">
       <Navbar />
 
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-6">
+      <main className="flex-1 max-w-7xl w-full mx-auto px-3.5 sm:px-6 lg:px-8 py-4 sm:py-6 lg:py-8 space-y-4 sm:space-y-6">
         {/* Top Header Navigation Bar */}
-        <div className="flex items-center justify-between gap-3 pb-3 sm:pb-4 border-b border-white/10">
+        <div className="flex items-center justify-between gap-2 sm:gap-3 pb-3 sm:pb-4 border-b border-white/10">
           <button
             type="button"
             onClick={() => router.push("/junctions")}
@@ -1051,6 +1084,7 @@ export default function ProfilePage({ params: propParams }: { params?: { id: str
               onUnblockUser={handleUnblockUser}
               onStartMessage={handleStartMessage}
               onJumpToThemeTab={isOwner ? () => handleSwitchTab("theme") : undefined}
+              onOpenChangeUsername={isOwner && isRegistered ? () => setIsChangeUsernameOpen(true) : undefined}
             />
           </div>
 
@@ -1058,7 +1092,7 @@ export default function ProfilePage({ params: propParams }: { params?: { id: str
           <div className="lg:col-span-8 xl:col-span-8 space-y-4 sm:space-y-6">
             {/* TAB NAVIGATION BAR */}
             <div
-              className={`sticky top-2 lg:static z-30 bg-[#12131A]/95 border border-white/10 rounded-2xl p-1 sm:p-1.5 grid gap-1 sm:gap-1.5 shadow-xl backdrop-blur-xl ${
+              className={`sticky top-[60px] sm:top-[68px] lg:static z-30 bg-[#12131A]/95 border border-white/10 rounded-2xl p-1 sm:p-1.5 grid gap-1 sm:gap-1.5 shadow-xl backdrop-blur-xl ${
                 TABS.length >= 4
                   ? "grid-cols-4"
                   : TABS.length === 3
@@ -1116,6 +1150,7 @@ export default function ProfilePage({ params: propParams }: { params?: { id: str
                     onSwitchTab={handleSwitchTab}
                     onLogout={handleLogout}
                     onOpenDeleteModal={() => setIsDeleteModalOpen(true)}
+                    onOpenChangeUsername={isOwner && isRegistered ? () => setIsChangeUsernameOpen(true) : undefined}
                   />
                 </motion.div>
               )}
@@ -1226,6 +1261,30 @@ export default function ProfilePage({ params: propParams }: { params?: { id: str
           onClose={() => setIsAvatarModalOpen(false)}
           onSelectVectorAvatar={handleSelectVectorAvatar}
           onUploadPhotoClick={() => fileInputRef.current?.click()}
+        />
+      )}
+
+      {/* Change Username Modal */}
+      {isOwner && isRegistered && (
+        <ChangeUsernameModal
+          isOpen={isChangeUsernameOpen}
+          currentUsername={profile.username}
+          onClose={() => setIsChangeUsernameOpen(false)}
+          onSuccess={(newUsername) => {
+            setProfile((prev) => (prev ? { ...prev, username: newUsername } : prev));
+            if (typeof window !== "undefined") {
+              window.dispatchEvent(
+                new CustomEvent("yapclub_profile_updated", {
+                  detail: { username: newUsername },
+                })
+              );
+            }
+            if (refreshUser) refreshUser();
+            showToast("success", `Username updated to @${newUsername}.`);
+            if (targetId !== "me" && !isProfileUuid(targetId)) {
+              router.replace(`/profile/${encodeURIComponent(newUsername)}`);
+            }
+          }}
         />
       )}
 

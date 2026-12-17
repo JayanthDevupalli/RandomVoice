@@ -13,8 +13,11 @@ interface TenureBadgeProps {
 }
 
 const POPOVER_OPEN_EVENT = "yapclub_tenure_popover_open";
-const FALLBACK_POPOVER_WIDTH = 156;
+const FALLBACK_POPOVER_WIDTH = 160;
 const VIEWPORT_PADDING = 8;
+const EMOJI_FONT_STYLE: React.CSSProperties = {
+  fontFamily: '"Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif',
+};
 
 /**
  * Renders the Wild Pack animal recognition badge based on user account age.
@@ -128,11 +131,15 @@ export function TenureBadge({
           title={badge.tooltip}
           aria-label={badge.tooltip}
           aria-expanded={isOpen}
-          className={`${badge.pillSizeClass} rounded-full border inline-flex items-center justify-center leading-none select-none shrink-0 shadow-xs cursor-pointer transition-transform active:scale-90 hover:scale-110 ${badge.pillClass} ${badge.animClass} ${
+          className={`w-5 h-5 sm:w-6 sm:h-6 rounded-full border box-border inline-flex items-center justify-center select-none shrink-0 shadow-xs cursor-pointer transition-colors duration-150 hover:brightness-110 active:scale-95 bg-[#161926]/85 ${badge.pillClass} ${badge.ringClass} ${
             isOpen ? "ring-2 ring-white/30" : ""
           } ${className}`}
         >
-          <span aria-hidden="true" className={`${badge.emojiSizeClass} leading-none`}>
+          <span
+            aria-hidden="true"
+            style={EMOJI_FONT_STYLE}
+            className={`inline-flex items-center justify-center leading-none ${badge.emojiSizeClass} ${badge.animClass}`}
+          >
             {badge.emoji}
           </span>
         </button>
@@ -151,7 +158,7 @@ export function TenureBadge({
                 left: coords.left,
                 zIndex: 9999,
               }}
-              className="w-max max-w-[210px] rounded-xl bg-[#131622] border border-white/15 px-2.5 py-1.5 shadow-[0_10px_28px_rgba(0,0,0,0.65)] text-left pointer-events-auto pack-popover-in"
+              className="w-max max-w-[220px] rounded-xl bg-[#131622] border border-white/15 px-3 py-1.5 shadow-[0_10px_28px_rgba(0,0,0,0.65)] text-left pointer-events-auto pack-popover-in"
             >
               {/* Small upward caret pointing to the emoji */}
               <div
@@ -159,7 +166,11 @@ export function TenureBadge({
                 className="absolute -top-[5px] w-2 h-2 rotate-45 bg-[#131622] border-l border-t border-white/15"
               />
               <div className="flex items-center gap-1.5 whitespace-nowrap">
-                <span aria-hidden="true" className="text-xs leading-none shrink-0">
+                <span
+                  aria-hidden="true"
+                  style={EMOJI_FONT_STYLE}
+                  className="text-sm leading-none shrink-0"
+                >
                   {badge.emoji}
                 </span>
                 <span className="text-[11px] font-semibold text-white">
@@ -181,8 +192,9 @@ export function TenureBadge({
       <span
         title={badge.tooltip}
         aria-label={badge.tooltip}
+        style={EMOJI_FONT_STYLE}
         className={`inline-flex items-center justify-center leading-none select-none shrink-0 ${
-          size === "xs" ? "text-[11px]" : "text-xs"
+          size === "xs" ? "text-xs" : "text-sm"
         } ${className}`}
       >
         <span aria-hidden="true">{badge.emoji}</span>
@@ -196,7 +208,7 @@ export function TenureBadge({
         title={badge.tooltip}
         className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-semibold tracking-wide select-none shrink-0 ${badge.pillClass} ${className}`}
       >
-        <span aria-hidden="true" className="text-xs leading-none">
+        <span aria-hidden="true" style={EMOJI_FONT_STYLE} className="text-sm leading-none">
           {badge.emoji}
         </span>
         <span>{badge.fullCaption}</span>
@@ -217,7 +229,11 @@ export function TenureBadge({
       title={badge.tooltip}
       className={`inline-flex items-center rounded-full border font-semibold tracking-tight select-none shrink-0 leading-tight ${sizeClass} ${badge.pillClass} ${className}`}
     >
-      <span aria-hidden="true" className="text-[10px] sm:text-[11px] leading-none">
+      <span
+        aria-hidden="true"
+        style={EMOJI_FONT_STYLE}
+        className="text-xs sm:text-[13px] leading-none"
+      >
         {badge.emoji}
       </span>
       <span className="truncate max-w-[68px]">{badge.shortCaption}</span>

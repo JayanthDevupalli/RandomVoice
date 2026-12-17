@@ -19,7 +19,7 @@ export interface TenureTierConfig {
   fullCaption: string;
   ageLabel: string;
   pillClass: string;
-  pillSizeClass: string;
+  ringClass: string;
   emojiSizeClass: string;
   animClass: string;
 }
@@ -48,11 +48,10 @@ export const TENURE_TIERS: TenureTierConfig[] = [
     shortCaption: "Eagle OG",
     fullCaption: "Sky King Eagle",
     ageLabel: "1 Year+",
-    pillClass:
-      "bg-gradient-to-br from-amber-500/30 via-yellow-500/20 to-indigo-500/25 text-amber-200 border-amber-400/60",
-    pillSizeClass: "w-[26px] h-[26px]",
-    emojiSizeClass: "text-[14px]",
-    animClass: "pack-anim-apex",
+    pillClass: "bg-amber-500/15 text-amber-200 border-amber-400/55",
+    ringClass: "pack-ring-apex",
+    emojiSizeClass: "text-[13.5px] sm:text-[15px]",
+    animClass: "pack-anim-grow",
   },
   {
     id: "elephant",
@@ -62,10 +61,10 @@ export const TENURE_TIERS: TenureTierConfig[] = [
     shortCaption: "11m+ Titan",
     fullCaption: "Titan Elephant",
     ageLabel: "11 Months+",
-    pillClass: "bg-yellow-500/25 text-amber-200 border-yellow-400/55",
-    pillSizeClass: "w-6 h-6",
-    emojiSizeClass: "text-[13.5px]",
-    animClass: "pack-anim-apex",
+    pillClass: "bg-yellow-500/15 text-amber-200 border-yellow-400/50",
+    ringClass: "pack-ring-apex",
+    emojiSizeClass: "text-[13px] sm:text-[14px]",
+    animClass: "pack-anim-grow",
   },
   {
     id: "lion",
@@ -75,9 +74,9 @@ export const TENURE_TIERS: TenureTierConfig[] = [
     shortCaption: "9m+ Lion",
     fullCaption: "Pride Lion",
     ageLabel: "9 Months+",
-    pillClass: "bg-amber-500/25 text-amber-200 border-amber-400/50",
-    pillSizeClass: "w-6 h-6",
-    emojiSizeClass: "text-[13px]",
+    pillClass: "bg-amber-500/15 text-amber-200 border-amber-400/45",
+    ringClass: "",
+    emojiSizeClass: "text-[13px] sm:text-[14px]",
     animClass: "pack-anim-grow",
   },
   {
@@ -88,9 +87,9 @@ export const TENURE_TIERS: TenureTierConfig[] = [
     shortCaption: "7m+ Tiger",
     fullCaption: "Bold Tiger",
     ageLabel: "7 Months+",
-    pillClass: "bg-orange-500/20 text-orange-200 border-orange-400/45",
-    pillSizeClass: "w-[23px] h-[23px]",
-    emojiSizeClass: "text-[12.5px]",
+    pillClass: "bg-orange-500/15 text-orange-200 border-orange-400/45",
+    ringClass: "",
+    emojiSizeClass: "text-[12.5px] sm:text-[14px]",
     animClass: "pack-anim-grow",
   },
   {
@@ -101,9 +100,9 @@ export const TENURE_TIERS: TenureTierConfig[] = [
     shortCaption: "5m+ Leopard",
     fullCaption: "Shadow Leopard",
     ageLabel: "5 Months+",
-    pillClass: "bg-fuchsia-500/20 text-fuchsia-200 border-fuchsia-400/40",
-    pillSizeClass: "w-[22px] h-[22px]",
-    emojiSizeClass: "text-[12px]",
+    pillClass: "bg-fuchsia-500/15 text-fuchsia-200 border-fuchsia-400/45",
+    ringClass: "",
+    emojiSizeClass: "text-[12px] sm:text-[13.5px]",
     animClass: "pack-anim-grow",
   },
   {
@@ -114,9 +113,9 @@ export const TENURE_TIERS: TenureTierConfig[] = [
     shortCaption: "3m+ Wolf",
     fullCaption: "Pack Wolf",
     ageLabel: "3 Months+",
-    pillClass: "bg-indigo-500/20 text-indigo-200 border-indigo-400/40",
-    pillSizeClass: "w-[21px] h-[21px]",
-    emojiSizeClass: "text-[11.5px]",
+    pillClass: "bg-indigo-500/15 text-indigo-200 border-indigo-400/45",
+    ringClass: "",
+    emojiSizeClass: "text-[12px] sm:text-[13.5px]",
     animClass: "pack-anim-breath",
   },
   {
@@ -127,9 +126,9 @@ export const TENURE_TIERS: TenureTierConfig[] = [
     shortCaption: "1m+ Fox",
     fullCaption: "Clever Fox",
     ageLabel: "1 Month+",
-    pillClass: "bg-emerald-500/20 text-emerald-200 border-emerald-400/35",
-    pillSizeClass: "w-5 h-5",
-    emojiSizeClass: "text-[11px]",
+    pillClass: "bg-emerald-500/15 text-emerald-200 border-emerald-400/45",
+    ringClass: "",
+    emojiSizeClass: "text-[12px] sm:text-[13px]",
     animClass: "pack-anim-breath",
   },
   {
@@ -140,9 +139,9 @@ export const TENURE_TIERS: TenureTierConfig[] = [
     shortCaption: "1w+ Bunny",
     fullCaption: "Swift Bunny",
     ageLabel: "1 Week+",
-    pillClass: "bg-cyan-500/15 text-cyan-200 border-cyan-400/30",
-    pillSizeClass: "w-5 h-5",
-    emojiSizeClass: "text-[10.5px]",
+    pillClass: "bg-cyan-500/15 text-cyan-200 border-cyan-400/45",
+    ringClass: "",
+    emojiSizeClass: "text-[11.5px] sm:text-[13px]",
     animClass: "pack-anim-breath",
   },
   {
@@ -153,9 +152,9 @@ export const TENURE_TIERS: TenureTierConfig[] = [
     shortCaption: "1d+ Mouse",
     fullCaption: "Little Mouse",
     ageLabel: "1 Day+",
-    pillClass: "bg-sky-500/15 text-sky-200 border-sky-400/30",
-    pillSizeClass: "w-[19px] h-[19px]",
-    emojiSizeClass: "text-[10px]",
+    pillClass: "bg-sky-500/15 text-sky-200 border-sky-400/45",
+    ringClass: "",
+    emojiSizeClass: "text-[11px] sm:text-[12.5px]",
     animClass: "",
   },
   {
@@ -166,9 +165,9 @@ export const TENURE_TIERS: TenureTierConfig[] = [
     shortCaption: "Hatchling",
     fullCaption: "Fresh Hatchling",
     ageLabel: "Just Joined",
-    pillClass: "bg-yellow-500/15 text-yellow-200 border-yellow-400/30",
-    pillSizeClass: "w-[18px] h-[18px]",
-    emojiSizeClass: "text-[9.5px]",
+    pillClass: "bg-yellow-500/15 text-yellow-200 border-yellow-400/45",
+    ringClass: "",
+    emojiSizeClass: "text-[11px] sm:text-[12.5px]",
     animClass: "",
   },
 ];

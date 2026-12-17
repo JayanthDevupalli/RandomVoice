@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from "react";
 import {
+  AtSign,
   Camera,
   Check,
   Edit3,
@@ -58,6 +59,7 @@ interface ProfileHeroCardProps {
   onUnblockUser: () => void;
   onStartMessage: () => void;
   onJumpToThemeTab?: () => void;
+  onOpenChangeUsername?: () => void;
 }
 
 export function ProfileHeroCard({
@@ -90,6 +92,7 @@ export function ProfileHeroCard({
   onUnblockUser,
   onStartMessage,
   onJumpToThemeTab,
+  onOpenChangeUsername,
 }: ProfileHeroCardProps) {
   const [isEditing, setIsEditing] = useState(false);
   const [displayNameInput, setDisplayNameInput] = useState(profile.display_name || profile.username);
@@ -129,31 +132,31 @@ export function ProfileHeroCard({
     <div className="bg-[#12131A]/95 border border-white/10 rounded-3xl shadow-2xl backdrop-blur-xl overflow-hidden relative group">
       {/* Gradient-Compatible Cover Banner Accent */}
       <div
-        className="h-20 sm:h-32 w-full relative transition-all duration-500 border-b border-white/10 overflow-hidden"
+        className="h-24 sm:h-32 w-full relative transition-all duration-500 overflow-hidden"
         style={{ background: cardBg }}
       >
-        <div className="absolute inset-0 bg-gradient-to-b from-black/15 via-black/15 to-[#12131A]" />
-        <div className="absolute inset-x-0 top-0 h-[1px] bg-gradient-to-r from-transparent via-white/30 to-transparent pointer-events-none" />
+        <div className="absolute inset-0 bg-gradient-to-b from-black/20 via-black/25 to-[#12131A]" />
+        <div className="absolute inset-x-0 top-0 h-[1px] bg-gradient-to-r from-transparent via-white/25 to-transparent pointer-events-none" />
 
         {isOwner && onJumpToThemeTab ? (
           <button
             type="button"
             onClick={onJumpToThemeTab}
-            className="absolute top-3 right-3 px-2.5 py-1 rounded-full bg-black/45 hover:bg-black/65 backdrop-blur-md border border-white/15 text-[10px] font-semibold text-slate-200 flex items-center gap-1.5 transition-all cursor-pointer active:scale-95"
+            className="absolute top-3 right-3 px-2.5 py-1 rounded-full bg-black/55 hover:bg-black/75 backdrop-blur-md border border-white/20 text-[10px] font-semibold text-white flex items-center gap-1.5 transition-all cursor-pointer active:scale-95 shadow-md"
           >
             <Sparkles size={11} className="text-indigo-300" />
-            <span>Edit Card Theme</span>
+            <span>Edit Theme</span>
           </button>
         ) : (
-          <div className="absolute top-3 right-3 px-2.5 py-1 rounded-full bg-black/40 backdrop-blur-md border border-white/10 text-[10px] font-medium text-slate-300 flex items-center gap-1.5">
+          <div className="absolute top-3 right-3 px-2.5 py-1 rounded-full bg-black/45 backdrop-blur-md border border-white/10 text-[10px] font-medium text-slate-200 flex items-center gap-1.5">
             <Sparkles size={11} className="text-indigo-400" />
-            <span>Voice Card Theme</span>
+            <span>Voice Card</span>
           </div>
         )}
       </div>
 
       {/* Profile Details Container */}
-      <div className="px-4 sm:px-6 pb-5 sm:pb-6 relative flex flex-col items-center text-center -mt-11 sm:-mt-14">
+      <div className="px-4 sm:px-6 pb-5 sm:pb-6 relative flex flex-col items-center text-center -mt-12 sm:-mt-14">
         {/* Blocked by viewer banner */}
         {isBlockedByMe && (
           <div className="w-full mb-3 px-3.5 py-2 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-300 text-xs font-semibold flex items-center justify-center gap-2 animate-in fade-in">
@@ -163,11 +166,11 @@ export function ProfileHeroCard({
         )}
 
         {/* Avatar with Ring + Online Indicator */}
-        <div className="relative mb-2 flex flex-col items-center">
+        <div className="relative mb-3 flex flex-col items-center">
           <div className="relative">
             <div
               onClick={() => isOwner && onOpenAvatarModal()}
-              className={`w-20 h-20 sm:w-28 sm:h-28 rounded-full overflow-hidden border-4 border-[#12131A] shadow-2xl bg-indigo-900/40 flex items-center justify-center relative ${
+              className={`w-[88px] h-[88px] sm:w-28 sm:h-28 rounded-full overflow-hidden border-4 border-[#12131A] shadow-2xl bg-indigo-900/40 flex items-center justify-center relative ${
                 isOwner ? "cursor-pointer group/avatar" : ""
               }`}
               title={isOwner ? "Click to customize avatar" : undefined}
@@ -191,7 +194,7 @@ export function ProfileHeroCard({
               {isOwner && (
                 <div className="absolute inset-0 bg-black/60 opacity-0 group-hover/avatar:opacity-100 transition-opacity flex flex-col items-center justify-center text-white text-[10px] font-bold gap-1 backdrop-blur-[2px]">
                   <Camera size={20} className="text-white drop-shadow" />
-                  <span>Change Avatar</span>
+                  <span>Change Photo</span>
                 </div>
               )}
             </div>
@@ -209,56 +212,27 @@ export function ProfileHeroCard({
                 onClick={onOpenAvatarModal}
                 disabled={isUploadingAvatar}
                 className="absolute bottom-0.5 right-0.5 w-8 h-8 bg-indigo-600 hover:bg-indigo-500 text-white rounded-full flex items-center justify-center shadow-lg transition-transform active:scale-95 disabled:opacity-50 cursor-pointer border-2 border-[#12131A] z-10"
-                title="Customize Avatar"
-                aria-label="Customize Avatar"
+                title="Change Avatar or Photo"
+                aria-label="Change Avatar or Photo"
               >
                 {isUploadingAvatar ? <Loader2 size={14} className="animate-spin" /> : <Camera size={14} />}
               </button>
             )}
           </div>
-
-          {isOwner && (
-            <button
-              type="button"
-              onClick={onOpenAvatarModal}
-              disabled={isUploadingAvatar}
-              className="hidden sm:flex mt-2 text-[11px] font-semibold text-indigo-400 hover:text-indigo-300 transition-colors items-center gap-1 cursor-pointer"
-            >
-              <Camera size={12} />
-              <span>Change Photo or Icon</span>
-            </button>
-          )}
         </div>
 
-        {/* Shown Name & Edit Button */}
-        <div className="flex items-center justify-center gap-2 flex-wrap mb-1">
-          <h1 className="text-xl sm:text-2xl font-extrabold text-white tracking-tight flex items-center gap-2">
-            <span>{profile.display_name || profile.username}</span>
-            {profileRole !== "user" && <RoleBadge role={profileRole} size="xs" showLabel={false} />}
-          </h1>
-          {isOwner && !isEditing && (
-            <button
-              type="button"
-              onClick={() => {
-                setDisplayNameInput(profile.display_name || profile.username || "");
-                setBioInput(profile.bio || "");
-                setIsEditing(true);
-              }}
-              className="flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-white/10 hover:bg-white/20 text-slate-200 border border-white/10 transition-all cursor-pointer active:scale-95 shadow-sm"
-              title="Edit Shown Name & Bio"
-            >
-              <Edit3 size={12} className="text-indigo-400" />
-              <span>Edit</span>
-            </button>
-          )}
-        </div>
+        {/* Centered Identity: Shown Name & Handle */}
+        <h1 className="text-xl sm:text-2xl font-extrabold text-white tracking-tight flex items-center justify-center gap-2 max-w-full">
+          <span className="truncate">{profile.display_name || profile.username}</span>
+          {profileRole !== "user" && <RoleBadge role={profileRole} size="xs" showLabel={false} />}
+        </h1>
 
-        <div className="text-xs sm:text-sm font-semibold text-indigo-300/80 mb-2">
+        <p className="text-xs sm:text-sm font-semibold text-indigo-300/85 mt-0.5 mb-3">
           @{profile.username}
-        </div>
+        </p>
 
         {/* Role, Account Type, Presence & Join Date Pills */}
-        <div className="flex items-center gap-1.5 mb-3 flex-wrap justify-center">
+        <div className="flex items-center gap-1.5 mb-3.5 flex-wrap justify-center">
           {hasBlockedMe ? (
             <span className="text-[11px] font-semibold text-rose-300 bg-rose-500/10 border border-rose-500/20 px-3 py-1 rounded-full flex items-center gap-1">
               <ShieldAlert size={12} className="text-rose-400" />
@@ -274,21 +248,21 @@ export function ProfileHeroCard({
               {profileRole !== "user" ? (
                 <RoleBadge role={profileRole} size="sm" showLabel={true} />
               ) : (
-                <span className="text-[11px] font-semibold text-slate-300 bg-white/5 border border-white/10 px-2.5 py-1 rounded-full flex items-center gap-1">
-                  <ShieldCheck size={12} className={!isProfileGuest ? "text-indigo-400" : "text-amber-400"} />
-                  {!isProfileGuest ? "Registered Member" : "Guest Handle"}
+                <span className="text-[11px] font-medium text-slate-300 bg-white/[0.04] border border-white/10 px-2.5 py-0.5 rounded-full flex items-center gap-1">
+                  <ShieldCheck size={11} className={!isProfileGuest ? "text-indigo-400" : "text-amber-400"} />
+                  {!isProfileGuest ? "Member" : "Guest"}
                 </span>
               )}
 
               {showPresenceDot && (
-                <span className="text-[11px] font-semibold text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 px-2.5 py-1 rounded-full flex items-center gap-1.5">
+                <span className="text-[11px] font-semibold text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 px-2.5 py-0.5 rounded-full flex items-center gap-1.5">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
                   Online
                 </span>
               )}
 
               {memberSince && (
-                <span className="text-[11px] font-medium text-slate-400 bg-white/5 border border-white/10 px-2.5 py-1 rounded-full flex items-center gap-1">
+                <span className="text-[11px] font-medium text-slate-400 bg-white/[0.04] border border-white/10 px-2.5 py-0.5 rounded-full flex items-center gap-1">
                   <Calendar size={11} className="text-slate-400" />
                   Joined {memberSince}
                 </span>
@@ -299,23 +273,23 @@ export function ProfileHeroCard({
 
         {/* Vibe Status Pill */}
         {!hasBlockedMe && vibeStatus && (
-          <div className="mb-3 px-3 py-1 rounded-full bg-indigo-500/10 border border-indigo-500/20 text-[11px] font-medium text-indigo-200 flex items-center gap-1.5 max-w-full">
+          <div className="mb-3.5 px-3 py-1 rounded-full bg-indigo-500/10 border border-indigo-500/20 text-[11px] font-medium text-indigo-200 flex items-center gap-1.5 max-w-full">
             <Radio size={11} className="text-indigo-400 shrink-0" />
             <span className="truncate">{vibeStatus}</span>
           </div>
         )}
 
         {/* Stats Row */}
-        <div className="w-full grid grid-cols-2 gap-2 p-2.5 rounded-2xl bg-black/40 border border-white/5 mb-3">
+        <div className="w-full grid grid-cols-2 divide-x divide-white/10 p-2 rounded-2xl bg-black/40 border border-white/5 mb-3">
           {hasBlockedMe ? (
             <>
-              <div className="flex flex-col items-center py-1.5 rounded-xl opacity-60">
+              <div className="flex flex-col items-center py-1.5 opacity-60">
                 <span className="font-extrabold text-white text-base sm:text-lg">--</span>
-                <span className="text-slate-400 text-xs font-medium">Followers</span>
+                <span className="text-slate-400 text-[11px] font-medium">Followers</span>
               </div>
-              <div className="flex flex-col items-center py-1.5 rounded-xl opacity-60">
+              <div className="flex flex-col items-center py-1.5 opacity-60">
                 <span className="font-extrabold text-white text-base sm:text-lg">--</span>
-                <span className="text-slate-400 text-xs font-medium">Following</span>
+                <span className="text-slate-400 text-[11px] font-medium">Following</span>
               </div>
             </>
           ) : (
@@ -323,7 +297,7 @@ export function ProfileHeroCard({
               <button
                 type="button"
                 onClick={() => onOpenConnections("followers")}
-                className="flex flex-col items-center py-1.5 rounded-xl hover:bg-white/5 transition-all cursor-pointer group"
+                className="flex flex-col items-center py-1.5 rounded-l-xl hover:bg-white/5 transition-all cursor-pointer group"
               >
                 <div className="flex items-center gap-1.5">
                   <span className="font-extrabold text-white text-base sm:text-lg">{followersCount}</span>
@@ -331,13 +305,13 @@ export function ProfileHeroCard({
                     <Lock size={12} className="text-slate-500 group-hover:text-slate-400 transition-colors" />
                   )}
                 </div>
-                <span className="text-slate-400 text-xs font-medium">Followers</span>
+                <span className="text-slate-400 text-[11px] font-medium">Followers</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => onOpenConnections("following")}
-                className="flex flex-col items-center py-1.5 rounded-xl hover:bg-white/5 transition-all cursor-pointer group"
+                className="flex flex-col items-center py-1.5 rounded-r-xl hover:bg-white/5 transition-all cursor-pointer group"
               >
                 <div className="flex items-center gap-1.5">
                   <span className="font-extrabold text-white text-base sm:text-lg">{followingCount}</span>
@@ -345,11 +319,45 @@ export function ProfileHeroCard({
                     <Lock size={12} className="text-slate-500 group-hover:text-slate-400 transition-colors" />
                   )}
                 </div>
-                <span className="text-slate-400 text-xs font-medium">Following</span>
+                <span className="text-slate-400 text-[11px] font-medium">Following</span>
               </button>
             </>
           )}
         </div>
+
+        {/* Owner Quick Actions Bar (Clean, Symmetric Mobile & Desktop) */}
+        {isOwner && !isEditing && (
+          <div
+            className={`w-full mb-3 grid gap-2 ${
+              isRegisteredOwner && onOpenChangeUsername ? "grid-cols-2" : "grid-cols-1"
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setDisplayNameInput(profile.display_name || profile.username || "");
+                setBioInput(profile.bio || "");
+                setIsEditing(true);
+              }}
+              className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] border border-white/10 text-xs font-semibold text-white transition-all cursor-pointer active:scale-[0.98]"
+            >
+              <Edit3 size={13} className="text-indigo-400 shrink-0" />
+              <span className="truncate">Edit Profile</span>
+            </button>
+
+            {isRegisteredOwner && onOpenChangeUsername && (
+              <button
+                type="button"
+                onClick={onOpenChangeUsername}
+                className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/25 text-xs font-semibold text-indigo-200 transition-all cursor-pointer active:scale-[0.98]"
+                title="Change @username (up to 3 per month)"
+              >
+                <AtSign size={13} className="text-indigo-400 shrink-0" />
+                <span className="truncate">Change ID</span>
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Owner Quick Access: Pending Incoming Follow Requests */}
         {isOwner && isRegisteredOwner && pendingRequestsCount > 0 && (
@@ -436,7 +444,7 @@ export function ProfileHeroCard({
               </div>
             </div>
           ) : (
-            <div className="relative group p-3.5 rounded-2xl bg-black/30 border border-white/5 hover:border-white/10 transition-colors text-center w-full">
+            <div className="p-3.5 rounded-2xl bg-black/30 border border-white/5 text-center w-full">
               <div className="flex items-center justify-center gap-1 text-[11px] font-semibold text-slate-400 mb-1">
                 <Quote size={12} className="text-indigo-400" />
                 <span>About</span>
@@ -444,22 +452,6 @@ export function ProfileHeroCard({
               <p className="text-slate-300 text-xs sm:text-sm leading-relaxed whitespace-pre-wrap">
                 {profile.bio || <span className="text-slate-500 italic">No bio written yet.</span>}
               </p>
-
-              {isOwner && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setDisplayNameInput(profile.display_name || profile.username || "");
-                    setBioInput(profile.bio || "");
-                    setIsEditing(true);
-                  }}
-                  className="absolute top-2.5 right-2.5 p-1.5 rounded-lg bg-white/10 text-slate-300 hover:text-white hover:bg-white/20 transition-all cursor-pointer"
-                  title="Edit Bio & Shown Name"
-                  aria-label="Edit Bio & Shown Name"
-                >
-                  <Edit3 size={13} />
-                </button>
-              )}
             </div>
           )}
         </div>

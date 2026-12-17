@@ -3142,6 +3142,39 @@ export function JunctionRoom({
             return [...prev, newP];
           });
         }
+      } else if (type === "participant_profile_updated" && payload) {
+        const matchKeys = [
+          payload.id,
+          payload.identity,
+          payload.oldUsername,
+          payload.username,
+        ]
+          .filter(Boolean)
+          .map((s: string) => String(s).toLowerCase().trim());
+
+        if (matchKeys.length > 0) {
+          const matchesPeer = (p: JunctionParticipant) => {
+            const candidates = [p.id, p.identity, p.username]
+              .filter(Boolean)
+              .map((s) => String(s).toLowerCase().trim());
+            return candidates.some((c) => matchKeys.includes(c));
+          };
+
+          const patchPeer = (p: JunctionParticipant): JunctionParticipant => ({
+            ...p,
+            ...(payload.avatar !== undefined ? { avatar: payload.avatar } : {}),
+            ...(payload.displayName !== undefined
+              ? { displayName: payload.displayName, name: payload.displayName }
+              : payload.name !== undefined
+              ? { name: payload.name, displayName: payload.name }
+              : {}),
+            ...(payload.cardBgColor !== undefined ? { cardBgColor: payload.cardBgColor } : {}),
+            ...(payload.username !== undefined ? { username: payload.username, identity: payload.username } : {}),
+          });
+
+          setParticipants((prev) => prev.map((p) => (matchesPeer(p) ? patchPeer(p) : p)));
+          setLiveKitRemoteParticipants((prev) => prev.map((p) => (matchesPeer(p) ? patchPeer(p) : p)));
+        }
       } else if (type === "room_participant_left" && payload) {
         const cleanTarget = (payload.identity || "").toLowerCase().trim();
         const cleanId = (payload.id || "").toLowerCase().trim();
@@ -3509,6 +3542,8 @@ export function JunctionRoom({
   pollJunctionRef.current = pollJunction;
   const onRoomMessageRef = useRef(onRoomMessage);
   onRoomMessageRef.current = onRoomMessage;
+  const broadcastRoomUpdateRef = useRef(broadcastRoomUpdate);
+  broadcastRoomUpdateRef.current = broadcastRoomUpdate;
 
   // Continuous Room Sync Effect: 8s lightweight heartbeat & Shared Supabase Realtime channel
   useEffect(() => {
@@ -3613,35 +3648,91 @@ export function JunctionRoom({
 
     supabaseChannelRef.current = roomChannel;
 
-    // Listen to global user profile / role updates broadcast from admin actions
+    // Listen to global user profile / role updates broadcast from admin & account actions
     const userUpdatesChannelId = `room_user_updates_${junctionId}`;
     const userUpdatesChannel = supabase
       .channel(userUpdatesChannelId)
       .on("broadcast", { event: "profile_updated" }, (msg: any) => {
         const p = msg?.payload;
         if (!p) return;
-        const { targetUsername, newRole } = p;
-        if (newRole && targetUsername) {
-          const cleanU = targetUsername.toLowerCase();
+        const { targetUserId, targetUsername, newRole, newUsername, avatar, displayName, cardBgColor } = p;
+        const cleanU = targetUsername ? String(targetUsername).toLowerCase() : "";
+        const cleanId = targetUserId ? String(targetUserId).toLowerCase() : "";
+        if (cleanU || cleanId) {
           setParticipants((prev) =>
-            prev.map((part) =>
-              part.username?.toLowerCase() === cleanU ||
-                part.identity?.toLowerCase() === cleanU ||
-                part.name?.toLowerCase() === cleanU
-                ? { ...part, userRole: newRole }
-                : part
-            )
+            prev.map((part) => {
+              const isMatch =
+                (cleanId && (part.id || "").toLowerCase() === cleanId) ||
+                (cleanU &&
+                  (part.username?.toLowerCase() === cleanU ||
+                    part.identity?.toLowerCase() === cleanU ||
+                    part.name?.toLowerCase() === cleanU));
+              if (!isMatch) return part;
+              return {
+                ...part,
+                ...(newRole ? { userRole: newRole } : {}),
+                ...(newUsername ? { username: newUsername, identity: newUsername } : {}),
+                ...(avatar !== undefined ? { avatar } : {}),
+                ...(displayName !== undefined ? { displayName, name: displayName } : {}),
+                ...(cardBgColor !== undefined ? { cardBgColor } : {}),
+              };
+            })
           );
         }
         triggerDebouncedPoll();
       })
       .subscribe();
 
+    // Instant local profile update bridge (avatar, displayName, card theme, username) without rejoining
+    const handleLocalRoomProfileSync = (e: any) => {
+      if (!hasJoinedSuccessfullyRef.current || joinedJunctionIdRef.current !== junctionId) return;
+      const detail = e?.detail;
+      if (!detail) return;
+      const { avatar, displayName, cardBgColor, username: updatedUsername } = detail;
+      if (!avatar && !displayName && !cardBgColor && !updatedUsername) return;
+
+      const s = latestSessionRef.current;
+      const myMatchIds = [s.myId, s.myIdentity, s.userId]
+        .filter(Boolean)
+        .map((val) => String(val).toLowerCase().trim());
+
+      setParticipants((prev) =>
+        prev.map((part) => {
+          const partIds = [part.id, part.identity, part.username]
+            .filter(Boolean)
+            .map((val) => String(val).toLowerCase().trim());
+          if (!partIds.some((pid) => myMatchIds.includes(pid))) return part;
+          return {
+            ...part,
+            ...(avatar !== undefined ? { avatar } : {}),
+            ...(displayName !== undefined ? { displayName, name: displayName } : {}),
+            ...(cardBgColor !== undefined ? { cardBgColor } : {}),
+            ...(updatedUsername !== undefined ? { username: updatedUsername, identity: updatedUsername } : {}),
+          };
+        })
+      );
+
+      broadcastRoomUpdateRef.current({
+        type: "participant_profile_updated",
+        payload: {
+          id: s.myId,
+          identity: updatedUsername || s.myIdentity,
+          oldUsername: s.myIdentity,
+          username: updatedUsername || s.myIdentity,
+          ...(displayName !== undefined ? { name: displayName, displayName } : {}),
+          ...(avatar !== undefined ? { avatar } : {}),
+          ...(cardBgColor !== undefined ? { cardBgColor } : {}),
+        },
+      });
+    };
+    window.addEventListener("yapclub_profile_updated", handleLocalRoomProfileSync);
+
     return () => {
       isMounted = false;
       clearTimeout(timerId);
       clearInterval(heartbeatTimerId);
       if (debounceTimer) clearTimeout(debounceTimer);
+      window.removeEventListener("yapclub_profile_updated", handleLocalRoomProfileSync);
       supabaseChannelRef.current = null;
       supabase.removeChannel(roomChannel);
       supabase.removeChannel(userUpdatesChannel);
@@ -5340,15 +5431,15 @@ export function JunctionRoom({
             id: existing.id || p.id,
             identity: existing.identity || p.identity,
             username: existing.username || p.username,
-            name: existing.name || p.name,
-            displayName: existing.displayName || p.displayName,
+            name: keepExistingModState ? (existing.name || p.name) : (p.name || existing.name),
+            displayName: keepExistingModState ? (existing.displayName || p.displayName) : (p.displayName || existing.displayName),
             role: existing.role && existing.role !== "speaker" ? existing.role : (p.role || existing.role),
             isMuted: resolvedMuted,
             isMutedByMod: resolvedMutedByMod,
             isSpeaking: activeSpeakers.some(s => s.toLowerCase() === key || s.toLowerCase() === (p.identity || "").toLowerCase()) || p.isSpeaking || existing.isSpeaking,
-            avatar: p.avatar && p.avatar !== "zap" ? p.avatar : existing.avatar,
-            cardBgColor: p.cardBgColor && p.cardBgColor !== "#465B73" ? p.cardBgColor : existing.cardBgColor,
-            userRole: p.userRole && p.userRole !== "user" ? p.userRole : existing.userRole,
+            avatar: keepExistingModState ? (existing.avatar || p.avatar) : (p.avatar && p.avatar !== "zap" ? p.avatar : existing.avatar),
+            cardBgColor: keepExistingModState ? (existing.cardBgColor || p.cardBgColor) : (p.cardBgColor && p.cardBgColor !== "#465B73" ? p.cardBgColor : existing.cardBgColor),
+            userRole: keepExistingModState ? (existing.userRole || p.userRole) : (p.userRole && p.userRole !== "user" ? p.userRole : existing.userRole),
             accountCreatedAt: p.accountCreatedAt ?? existing.accountCreatedAt,
             isGuest: p.isGuest !== undefined ? p.isGuest : existing.isGuest,
             joinedAt: stableJoinedAt,
@@ -6727,7 +6818,7 @@ export function JunctionRoom({
 
                             <div className="flex items-center gap-1.5 shrink-0 justify-end">
                               {isPrivateRoom && isParticipantHost(participant) && (
-                                <span className="w-5 h-5 rounded-full bg-amber-500/20 border border-amber-400/40 text-amber-300 flex items-center justify-center shadow-xs shrink-0" title="Room Host">
+                                <span className="w-5 h-5 sm:w-6 sm:h-6 rounded-full bg-amber-500/20 border border-amber-400/45 text-amber-300 flex items-center justify-center shadow-xs shrink-0" title="Room Host">
                                   <Shield size={11} className="fill-amber-400/40 text-amber-400" />
                                 </span>
                               )}
@@ -6737,7 +6828,7 @@ export function JunctionRoom({
                                 variant="emoji-pill"
                               />
                               {isLocal ? (
-                                <span className="px-2 py-0.5 rounded-full bg-indigo-500/25 text-indigo-300 border border-indigo-500/35 text-[8px] sm:text-[9px] font-extrabold tracking-wider shrink-0 shadow-xs uppercase">
+                                <span className="h-5 sm:h-6 px-2 rounded-full bg-indigo-500/25 text-indigo-300 border border-indigo-500/40 text-[8px] sm:text-[9px] font-extrabold tracking-wider inline-flex items-center justify-center shrink-0 shadow-xs uppercase">
                                   YOU
                                 </span>
                               ) : (

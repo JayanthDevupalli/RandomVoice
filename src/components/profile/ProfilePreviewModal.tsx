@@ -353,6 +353,19 @@ export function ProfilePreviewModal({
             })
           );
         }
+        try {
+          const { data: { session } } = await supabase.auth.getSession();
+          if (session?.access_token) {
+            fetch("/api/account/sync-room-profile", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${session.access_token}`,
+              },
+              body: JSON.stringify({}),
+            }).catch(() => {});
+          }
+        } catch {}
       } else {
         const { data: { session } } = await supabase.auth.getSession();
         await fetch("/api/admin/users", {

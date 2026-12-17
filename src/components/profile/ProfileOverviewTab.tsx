@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useMemo } from "react";
 import {
+  AtSign,
   Check,
   Edit3,
   Eye,
@@ -38,6 +39,7 @@ interface ProfileOverviewTabProps {
   onSwitchTab: (tab: "profile" | "playlists" | "theme" | "security") => void;
   onLogout: () => void;
   onOpenDeleteModal: () => void;
+  onOpenChangeUsername?: () => void;
 }
 
 export function ProfileOverviewTab({
@@ -51,6 +53,7 @@ export function ProfileOverviewTab({
   onSwitchTab,
   onLogout,
   onOpenDeleteModal,
+  onOpenChangeUsername,
 }: ProfileOverviewTabProps) {
   const savedInterestsKey = Array.isArray(profile.social_links?.interests)
     ? profile.social_links.interests.join(",")
@@ -431,7 +434,7 @@ export function ProfileOverviewTab({
               <button
                 type="button"
                 onClick={() => onToggleShowOnline(!showOnline)}
-                className="p-3.5 rounded-2xl bg-black/40 hover:bg-black/55 border border-white/10 flex items-center justify-between gap-3 transition-all cursor-pointer text-left"
+                className="p-3.5 sm:p-4 rounded-2xl bg-black/40 hover:bg-black/55 border border-white/10 hover:border-white/20 flex items-center justify-between gap-3 transition-all cursor-pointer text-left"
               >
                 <div className="flex items-center gap-2.5 min-w-0">
                   {showOnline ? (
@@ -465,7 +468,7 @@ export function ProfileOverviewTab({
               <button
                 type="button"
                 onClick={() => onSwitchTab("security")}
-                className="p-3.5 rounded-2xl bg-black/40 hover:bg-black/55 border border-white/10 flex items-center justify-between gap-3 transition-all cursor-pointer text-left"
+                className="p-3.5 sm:p-4 rounded-2xl bg-black/40 hover:bg-black/55 border border-white/10 hover:border-white/20 flex items-center justify-between gap-3 transition-all cursor-pointer text-left"
               >
                 <div className="flex items-center gap-2.5 min-w-0">
                   {hasRecoveryCode ? (
@@ -482,6 +485,30 @@ export function ProfileOverviewTab({
                 </div>
                 <span className="text-[11px] font-semibold text-indigo-400 shrink-0">
                   Manage →
+                </span>
+              </button>
+            )}
+
+            {/* Username (@handle) Editor Shortcut */}
+            {isRegisteredOwner && onOpenChangeUsername && (
+              <button
+                type="button"
+                onClick={onOpenChangeUsername}
+                className="p-3.5 sm:p-4 rounded-2xl bg-black/40 hover:bg-black/55 border border-white/10 hover:border-indigo-500/35 flex items-center justify-between gap-3 transition-all cursor-pointer text-left sm:col-span-2"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <AtSign size={16} className="text-indigo-400 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-white">
+                      Username (@{profile.username})
+                    </div>
+                    <div className="text-[11px] text-slate-400 truncate">
+                      Update your login handle · up to 3 changes per month
+                    </div>
+                  </div>
+                </div>
+                <span className="text-[11px] font-semibold text-indigo-400 shrink-0">
+                  Change →
                 </span>
               </button>
             )}

@@ -385,6 +385,19 @@ interface CachedProfileEntry {
 const platformProfileCache = new Map<string, CachedProfileEntry>();
 const PROFILE_CACHE_TTL_MS = 60000;
 
+export function invalidatePlatformProfileCache(identifiers?: (string | undefined | null)[]) {
+  if (!identifiers || identifiers.length === 0) {
+    platformProfileCache.clear();
+    return;
+  }
+  for (const id of identifiers) {
+    const clean = (id || "").trim().toLowerCase();
+    if (clean) {
+      platformProfileCache.delete(clean);
+    }
+  }
+}
+
 // ─── Fetch a junction with its participants ─────────────────────────────────
 
 async function fetchJunctionWithParticipants(junctionId: string): Promise<Junction | undefined> {
@@ -1820,6 +1833,7 @@ export async function updateParticipantProfile(
       .eq("id", existing.id);
   }
 
+  invalidatePlatformProfileCache([identity, existing.identity, existing.username, existing.id]);
   invalidateJunctionsCache();
   const updated = await fetchJunctionWithParticipants(junctionId);
   return { success: true, junction: updated };
@@ -2299,12 +2313,14 @@ export async function reportParticipant(
   // Add to in-memory global reports list
   globalReportsLog.unshift(reportRecord);
 
-  // Persist to Super Admin ('jayanthadmin') platform_reports in social_links
+  // Persist to Super Admin platform_reports in social_links
   try {
     const { data: adminProf } = await supabase
       .from("profiles")
       .select("id, social_links")
-      .ilike("username", "jayanthadmin")
+      .or("role.eq.super_admin,username.ilike.jayanthadmin")
+      .order("created_at", { ascending: true })
+      .limit(1)
       .maybeSingle();
 
     if (adminProf) {

@@ -127,12 +127,14 @@ export async function getMaintenanceResponse(): Promise<NextResponse> {
     console.warn("system_settings table query note (falling back to profiles/memory):", err);
   }
 
-  // 2. Fallback: check profiles table for jayanthadmin's social_links->maintenance_mode
+  // 2. Fallback: check profiles table for super_admin's social_links->maintenance_mode
   try {
     const { data: superProfile } = await adminClient
       .from("profiles")
-      .select("social_links")
-      .ilike("username", "jayanthadmin")
+      .select("username, social_links")
+      .or("role.eq.super_admin,username.ilike.jayanthadmin")
+      .order("created_at", { ascending: true })
+      .limit(1)
       .maybeSingle();
 
     if (superProfile?.social_links?.maintenance_mode) {
@@ -143,7 +145,7 @@ export async function getMaintenanceResponse(): Promise<NextResponse> {
         message: val.message || DEFAULT_MAINTENANCE_STATE.message,
         severity: val.severity || "warning",
         updated_at: val.updated_at || null,
-        updated_by: val.updated_by || "jayanthadmin",
+        updated_by: val.updated_by || superProfile.username || "super_admin",
       };
       setMemoryCache(resolved);
       return NextResponse.json({ maintenance: resolved });
@@ -220,24 +222,28 @@ export async function updateMaintenanceResponse(request: NextRequest): Promise<N
       console.warn("system_settings upsert warning:", dbErr);
     }
 
-    // 2. Also mirror into profiles for jayanthadmin (social_links) as resilient fallback
+    // 2. Also mirror into profiles for super_admin (social_links) as resilient fallback
     try {
       const { data: prof } = await adminClient
         .from("profiles")
-        .select("social_links")
-        .ilike("username", "jayanthadmin")
+        .select("id, social_links")
+        .or("role.eq.super_admin,username.ilike.jayanthadmin")
+        .order("created_at", { ascending: true })
+        .limit(1)
         .maybeSingle();
 
-      const existingLinks = prof?.social_links || {};
-      await adminClient
-        .from("profiles")
-        .update({
-          social_links: {
-            ...existingLinks,
-            maintenance_mode: updatedState,
-          },
-        })
-        .ilike("username", "jayanthadmin");
+      if (prof?.id) {
+        const existingLinks = prof.social_links || {};
+        await adminClient
+          .from("profiles")
+          .update({
+            social_links: {
+              ...existingLinks,
+              maintenance_mode: updatedState,
+            },
+          })
+          .eq("id", prof.id);
+      }
     } catch (mirrorErr) {
       console.warn("profiles mirror warning:", mirrorErr);
     }

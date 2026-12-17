@@ -235,7 +235,7 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
       .channel("user_updates_broadcast")
       .on("broadcast", { event: "profile_updated" }, (msg: any) => {
         if (!mounted || !msg?.payload) return;
-        const { targetUserId, targetUsername, newRole, isBanned, displayName } = msg.payload;
+        const { targetUserId, targetUsername, newRole, isBanned, displayName, newUsername, avatar, cardBgColor } = msg.payload;
         setUser((prev) => {
           if (!prev) return prev;
           const match = (targetUserId && prev.id === targetUserId) ||
@@ -243,8 +243,11 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
           if (!match) return prev;
           return {
             ...prev,
+            username: newUsername !== undefined ? newUsername : prev.username,
             name: displayName !== undefined ? displayName : prev.name,
             displayName: displayName !== undefined ? displayName : prev.displayName,
+            avatar: avatar !== undefined ? avatar : prev.avatar,
+            cardBgColor: cardBgColor !== undefined ? cardBgColor : prev.cardBgColor,
             role: newRole || prev.role,
             isBanned: isBanned !== undefined ? isBanned : prev.isBanned,
           };
@@ -255,14 +258,31 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
     const handleLocalProfileUpdate = (e: any) => {
       const updatedDisplayName = e?.detail?.displayName;
       const updatedAvatar = e?.detail?.avatar;
-      if (updatedDisplayName || updatedAvatar) {
+      const updatedUsername = e?.detail?.username;
+      const updatedCardBgColor = e?.detail?.cardBgColor;
+      if (updatedDisplayName || updatedAvatar || updatedUsername || updatedCardBgColor) {
         setUser((prev) => {
           if (!prev) return prev;
-          return {
+          const next = {
             ...prev,
+            ...(updatedUsername ? { username: updatedUsername } : {}),
             ...(updatedDisplayName ? { name: updatedDisplayName, displayName: updatedDisplayName } : {}),
             ...(updatedAvatar ? { avatar: updatedAvatar } : {}),
+            ...(updatedCardBgColor ? { cardBgColor: updatedCardBgColor } : {}),
           };
+          if (prev.isRegistered) {
+            syncGuestStorageWithProfile(
+              {
+                id: next.id,
+                username: next.username,
+                avatar: next.avatar,
+                bio: next.bio,
+              },
+              next.displayName || next.name || next.username,
+              next.cardBgColor || "#465B73"
+            );
+          }
+          return next;
         });
       }
     };

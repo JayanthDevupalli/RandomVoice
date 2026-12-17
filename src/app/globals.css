@@ -350,10 +350,10 @@
   contain-intrinsic-size: auto 156px;
 }
 
-/* Wolf Pack Single-Species Badge Progression (Small -> Large Animations) */
+/* Wild Pack Badge Animations (applied to inner emoji or subtle outer glow so 1px borders stay razor-sharp) */
 @keyframes packBreath {
   0%, 100% {
-    transform: scale(0.96);
+    transform: scale(0.95);
   }
   50% {
     transform: scale(1.06);
@@ -365,25 +365,23 @@
     transform: scale(0.92);
   }
   50% {
-    transform: scale(1.12);
+    transform: scale(1.1);
   }
 }
 
-@keyframes packApexAura {
+@keyframes packApexGlow {
   0%, 100% {
-    transform: scale(0.94);
-    box-shadow: 0 0 0 0 rgba(251, 191, 36, 0.35);
+    box-shadow: 0 0 0 0 rgba(251, 191, 36, 0.25);
   }
   50% {
-    transform: scale(1.14);
-    box-shadow: 0 0 12px 2px rgba(251, 191, 36, 0.45);
+    box-shadow: 0 0 10px 1px rgba(251, 191, 36, 0.45);
   }
 }
 
 @keyframes packPopIn {
   0% {
     opacity: 0;
-    transform: scale(0.75) translateY(-4px);
+    transform: scale(0.85) translateY(-4px);
   }
   100% {
     opacity: 1;
@@ -401,9 +399,8 @@
   will-change: transform;
 }
 
-.pack-anim-apex {
-  animation: packApexAura 2.2s ease-in-out infinite;
-  will-change: transform;
+.pack-ring-apex {
+  animation: packApexGlow 2.4s ease-in-out infinite;
 }
 
 .pack-popover-in {
@@ -414,7 +411,7 @@
 @media (prefers-reduced-motion: reduce) {
   .pack-anim-breath,
   .pack-anim-grow,
-  .pack-anim-apex,
+  .pack-ring-apex,
   .pack-popover-in {
     animation: none;
   }

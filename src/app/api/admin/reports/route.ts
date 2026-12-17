@@ -90,13 +90,15 @@ export async function GET(request: NextRequest) {
       }
     }
 
-    // 2. Load platform reports persisted on Super Admin ('jayanthadmin') profile
+    // 2. Load platform reports persisted on Super Admin profile
     let deletedReportIds = new Set<string>();
     try {
       const { data: adminProf } = await adminClient
         .from("profiles")
         .select("social_links")
-        .ilike("username", "jayanthadmin")
+        .or("role.eq.super_admin,username.ilike.jayanthadmin")
+        .order("created_at", { ascending: true })
+        .limit(1)
         .maybeSingle();
 
       if (adminProf?.social_links?.deleted_report_ids && Array.isArray(adminProf.social_links.deleted_report_ids)) {
@@ -195,7 +197,9 @@ export async function PATCH(request: NextRequest) {
       const { data: adminProf } = await adminClient
         .from("profiles")
         .select("id, social_links")
-        .ilike("username", "jayanthadmin")
+        .or("role.eq.super_admin,username.ilike.jayanthadmin")
+        .order("created_at", { ascending: true })
+        .limit(1)
         .maybeSingle();
 
       if (adminProf) {
@@ -283,7 +287,9 @@ export async function DELETE(request: NextRequest) {
       const { data: adminProf } = await adminClient
         .from("profiles")
         .select("id, social_links")
-        .ilike("username", "jayanthadmin")
+        .or("role.eq.super_admin,username.ilike.jayanthadmin")
+        .order("created_at", { ascending: true })
+        .limit(1)
         .maybeSingle();
 
       if (adminProf) {
