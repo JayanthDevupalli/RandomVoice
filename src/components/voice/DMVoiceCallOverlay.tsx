@@ -14,6 +14,7 @@ import {
   VolumeX, 
   Minimize2, 
   Maximize2,
+  GripVertical,
   Radio,
   Wifi,
   Loader2
@@ -237,6 +238,143 @@ export function DMVoiceCallOverlay() {
     isSelfSpeaking: false,
   });
 
+  // Floating Minimized Draggable Pill State & Handlers
+  const [minimizedPillPos, setMinimizedPillPos] = useState<{ x: number; y: number } | null>(null);
+  const [isDraggingPill, setIsDraggingPill] = useState(false);
+  const pillDragRef = useRef<{
+    isPointerDown: boolean;
+    pointerId: number | null;
+    startX: number;
+    startY: number;
+    initialX: number;
+    initialY: number;
+    hasMoved: boolean;
+    pillWidth: number;
+    pillHeight: number;
+  }>({
+    isPointerDown: false,
+    pointerId: null,
+    startX: 0,
+    startY: 0,
+    initialX: 0,
+    initialY: 0,
+    hasMoved: false,
+    pillWidth: 0,
+    pillHeight: 0,
+  });
+  const minimizedPillRef = useRef<HTMLDivElement | null>(null);
+
+  const handlePillPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    const rect = minimizedPillRef.current?.getBoundingClientRect();
+    if (!rect) return;
+
+    pillDragRef.current = {
+      isPointerDown: true,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      initialX: rect.left,
+      initialY: rect.top,
+      hasMoved: false,
+      pillWidth: rect.width,
+      pillHeight: rect.height,
+    };
+
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {}
+  };
+
+  const handlePillPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!pillDragRef.current.isPointerDown || pillDragRef.current.pointerId !== e.pointerId) return;
+
+    const dx = e.clientX - pillDragRef.current.startX;
+    const dy = e.clientY - pillDragRef.current.startY;
+
+    if (!pillDragRef.current.hasMoved && Math.hypot(dx, dy) > 4) {
+      pillDragRef.current.hasMoved = true;
+      setIsDraggingPill(true);
+    }
+
+    if (pillDragRef.current.hasMoved) {
+      const margin = 12;
+      const maxX = Math.max(margin, window.innerWidth - pillDragRef.current.pillWidth - margin);
+      const maxY = Math.max(margin, window.innerHeight - pillDragRef.current.pillHeight - margin);
+
+      const newX = Math.max(margin, Math.min(maxX, pillDragRef.current.initialX + dx));
+      const newY = Math.max(margin, Math.min(maxY, pillDragRef.current.initialY + dy));
+      setMinimizedPillPos({ x: newX, y: newY });
+    }
+  };
+
+  const handlePillPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (pillDragRef.current.pointerId !== e.pointerId) return;
+
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {}
+    }
+
+    pillDragRef.current.isPointerDown = false;
+    pillDragRef.current.pointerId = null;
+
+    if (isDraggingPill) {
+      setIsDraggingPill(false);
+    }
+
+    if (e.type === "pointercancel") {
+      pillDragRef.current.hasMoved = false;
+    }
+  };
+
+  const handlePillClick = () => {
+    if (pillDragRef.current.hasMoved) {
+      pillDragRef.current.hasMoved = false;
+      return;
+    }
+    setIsMinimized(false);
+  };
+
+  useEffect(() => {
+    const handleResize = () => {
+      setMinimizedPillPos((prev) => {
+        if (!prev) return null;
+        const margin = 12;
+        const width = minimizedPillRef.current?.offsetWidth || 300;
+        const height = minimizedPillRef.current?.offsetHeight || 52;
+        const maxX = Math.max(margin, window.innerWidth - width - margin);
+        const maxY = Math.max(margin, window.innerHeight - height - margin);
+        return {
+          x: Math.max(margin, Math.min(prev.x, maxX)),
+          y: Math.max(margin, Math.min(prev.y, maxY)),
+        };
+      });
+    };
+    window.addEventListener("resize", handleResize);
+    return () => window.removeEventListener("resize", handleResize);
+  }, []);
+
+  useEffect(() => {
+    if (callState !== "connected") {
+      setMinimizedPillPos(null);
+      setIsDraggingPill(false);
+      pillDragRef.current.isPointerDown = false;
+      pillDragRef.current.hasMoved = false;
+      pillDragRef.current.pointerId = null;
+    }
+  }, [callState, activeCall?.callId]);
+
+  useEffect(() => {
+    if (!isMinimized) {
+      setIsDraggingPill(false);
+      pillDragRef.current.isPointerDown = false;
+      pillDragRef.current.hasMoved = false;
+      pillDragRef.current.pointerId = null;
+    }
+  }, [isMinimized]);
+
   const handlePeerStateChange = useCallback(
     (state: { isPeerMuted: boolean; isPeerSpeaking: boolean; isSelfSpeaking: boolean }) => {
       setPeerState(state);
@@ -433,80 +571,127 @@ export function DMVoiceCallOverlay() {
           </LiveKitRoom>
         )}
 
-        {/* MINIMIZED FLOATING CALL PILL */}
+        {/* MINIMIZED FLOATING CALL PILL (Draggable) */}
         {isMinimized ? (
-          <div className="fixed top-20 right-4 z-[90] flex items-center gap-3 p-2.5 px-4 rounded-full bg-[#12131C]/95 border border-indigo-500/30 shadow-2xl backdrop-blur-xl animate-in slide-in-from-top-4 duration-200">
-            <div className="flex items-center gap-2">
-              <div className="relative w-8 h-8 rounded-full bg-slate-800 border border-emerald-400 overflow-hidden shrink-0">
-                {peer.avatar?.includes("http") ? (
-                  <img src={peer.avatar} alt={peer.username} className="w-full h-full object-cover" />
-                ) : (
-                  <UserAvatar avatar={peer.avatar} size="sm" className="!w-full !h-full" />
-                )}
-                {peerState.isPeerSpeaking && (
-                  <span className="absolute inset-0 rounded-full bg-emerald-400/40 animate-ping" />
-                )}
-                <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-400 border border-black" />
+          <div
+            ref={minimizedPillRef}
+            onPointerDown={handlePillPointerDown}
+            onPointerMove={handlePillPointerMove}
+            onPointerUp={handlePillPointerUp}
+            onPointerCancel={handlePillPointerUp}
+            onClick={handlePillClick}
+            style={
+              minimizedPillPos
+                ? { left: `${minimizedPillPos.x}px`, top: `${minimizedPillPos.y}px` }
+                : { top: "80px", right: "16px" }
+            }
+            className={`fixed z-[120] pointer-events-auto touch-none select-none transition-transform duration-100 animate-in fade-in zoom-in-95 duration-200 ${
+              isDraggingPill ? "cursor-grabbing scale-[1.04]" : "cursor-grab hover:scale-[1.01]"
+            }`}
+            title="Drag to reposition, tap to expand"
+          >
+            <div
+              className={`flex items-center gap-2 sm:gap-2.5 py-1.5 pl-2.5 pr-2.5 max-w-[calc(100vw-24px)] rounded-full bg-[#12131C]/95 hover:bg-[#161824]/95 border border-indigo-500/30 hover:border-indigo-500/50 backdrop-blur-2xl shadow-[0_12px_40px_rgba(0,0,0,0.85)] transition-shadow duration-200 ${
+                isDraggingPill ? "shadow-[0_16px_50px_rgba(99,102,241,0.35)] ring-2 ring-indigo-500/60" : ""
+              }`}
+            >
+              {/* Drag Grip Handle */}
+              <div className="pl-0.5 text-slate-500 hover:text-slate-300 transition-colors shrink-0">
+                <GripVertical size={14} />
               </div>
 
-              <div className="flex flex-col">
-                <span className="text-xs font-bold text-white leading-tight truncate max-w-[100px]">
-                  {peer.username}
-                </span>
-                <span className="text-[10px] font-mono text-emerald-400 flex items-center gap-1">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                  {formatTime(callDuration)}
-                </span>
+              <div className="flex items-center gap-2 min-w-0">
+                <div className="relative w-8 h-8 rounded-full bg-slate-800 border border-emerald-400 overflow-hidden shrink-0">
+                  {peer.avatar?.includes("http") ? (
+                    <img src={peer.avatar} alt={peer.username} className="w-full h-full object-cover pointer-events-none" />
+                  ) : (
+                    <UserAvatar avatar={peer.avatar} size="sm" className="!w-full !h-full" />
+                  )}
+                  {peerState.isPeerSpeaking && (
+                    <span className="absolute inset-0 rounded-full bg-emerald-400/40 animate-ping" />
+                  )}
+                  <span className="absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full bg-emerald-400 border border-black" />
+                </div>
+
+                <div className="flex flex-col min-w-0">
+                  <span className="text-xs font-bold text-white leading-tight truncate max-w-[90px] sm:max-w-[110px]">
+                    {peer.username}
+                  </span>
+                  <span className="text-[10px] font-mono text-emerald-400 flex items-center gap-1">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                    {formatTime(callDuration)}
+                  </span>
+                </div>
               </div>
-            </div>
 
-            <div className="h-4 w-px bg-white/10" />
+              <div className="h-5 w-px bg-white/10 shrink-0" />
 
-            {/* Pill Controls */}
-            <div className="flex items-center gap-1.5">
-              {/* Mute Mic Toggle */}
-              <button
-                onClick={toggleMute}
-                className={`p-2 rounded-full text-xs transition-colors active:scale-95 ${
-                  isMuted || isDeafened
-                    ? "bg-rose-500/20 text-rose-400 border border-rose-500/30"
-                    : "text-slate-300 hover:text-white hover:bg-white/10"
-                }`}
-                title={isMuted ? "Unmute Microphone" : "Mute Microphone"}
-              >
-                {isMuted || isDeafened ? <MicOff size={14} /> : <Mic size={14} />}
-              </button>
+              {/* Pill Controls */}
+              <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+                {/* Mute Mic Toggle */}
+                <button
+                  type="button"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleMute();
+                  }}
+                  className={`p-2 rounded-full text-xs transition-colors active:scale-95 cursor-pointer ${
+                    isMuted || isDeafened
+                      ? "bg-rose-500/20 text-rose-400 border border-rose-500/30"
+                      : "text-slate-300 hover:text-white hover:bg-white/10"
+                  }`}
+                  title={isMuted ? "Unmute Microphone" : "Mute Microphone"}
+                >
+                  {isMuted || isDeafened ? <MicOff size={14} /> : <Mic size={14} />}
+                </button>
 
-              {/* Speaker Toggle (Deafen) */}
-              <button
-                onClick={toggleDeafen}
-                className={`p-2 rounded-full text-xs transition-colors active:scale-95 ${
-                  isDeafened
-                    ? "bg-amber-500/20 text-amber-400 border border-amber-500/30"
-                    : "text-slate-300 hover:text-white hover:bg-white/10"
-                }`}
-                title={isDeafened ? "Turn Speaker On" : "Turn Speaker Off"}
-              >
-                {isDeafened ? <VolumeX size={14} /> : <Volume2 size={14} />}
-              </button>
+                {/* Speaker Toggle (Deafen) */}
+                <button
+                  type="button"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleDeafen();
+                  }}
+                  className={`p-2 rounded-full text-xs transition-colors active:scale-95 cursor-pointer ${
+                    isDeafened
+                      ? "bg-amber-500/20 text-amber-400 border border-amber-500/30"
+                      : "text-slate-300 hover:text-white hover:bg-white/10"
+                  }`}
+                  title={isDeafened ? "Turn Speaker On" : "Turn Speaker Off"}
+                >
+                  {isDeafened ? <VolumeX size={14} /> : <Volume2 size={14} />}
+                </button>
 
-              {/* Expand Modal */}
-              <button
-                onClick={() => setIsMinimized(false)}
-                className="p-2 rounded-full text-slate-300 hover:text-white hover:bg-white/10 transition-colors active:scale-95"
-                title="Expand Call"
-              >
-                <Maximize2 size={14} />
-              </button>
+                {/* Expand Modal */}
+                <button
+                  type="button"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setIsMinimized(false);
+                  }}
+                  className="p-2 rounded-full text-slate-300 hover:text-white hover:bg-white/10 transition-colors active:scale-95 cursor-pointer"
+                  title="Expand Call"
+                >
+                  <Maximize2 size={14} />
+                </button>
 
-              {/* End Call */}
-              <button
-                onClick={endCall}
-                className="p-2 rounded-full bg-rose-600 text-white hover:bg-rose-500 transition-colors ml-0.5 active:scale-95"
-                title="End Call"
-              >
-                <PhoneOff size={14} />
-              </button>
+                {/* End Call */}
+                <button
+                  type="button"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    endCall();
+                  }}
+                  className="p-2 rounded-full bg-rose-600 text-white hover:bg-rose-500 transition-colors ml-0.5 active:scale-95 cursor-pointer"
+                  title="End Call"
+                >
+                  <PhoneOff size={14} />
+                </button>
+              </div>
             </div>
           </div>
         ) : (
