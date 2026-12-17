@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 import { UserAvatar } from "@/components/ui/UserAvatar";
 import { RoleBadge } from "@/components/ui/RoleBadge";
+import { TenureBadge } from "@/components/ui/TenureBadge";
 import { JunctionParticipant } from "@/lib/types";
 import { useRouter } from "next/navigation";
 import { socialService, RelationshipStatus } from "@/lib/social-service";
@@ -485,9 +486,17 @@ export function ProfilePreviewModal({
                       </div>
                     )}
 
-                    <p className="text-xs font-semibold text-indigo-300/80 mb-1">
+                    <p className="text-xs font-semibold text-indigo-300/80 mb-1.5">
                       @{profile.username}
                     </p>
+
+                    <div className="mb-2">
+                      <TenureBadge
+                        accountCreatedAt={profile.created_at || participant?.accountCreatedAt}
+                        isGuest={false}
+                        variant="full"
+                      />
+                    </div>
 
                     {relationship?.isFollowing && relationship?.followsMe ? (
                       <div className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-semibold text-emerald-300 mb-2">
@@ -730,9 +739,8 @@ export function ProfilePreviewModal({
                   )}
                 </div>
 
-                <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/5 border border-white/10 text-[11px] font-semibold text-slate-300 tracking-wide mb-4">
-                  <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
-                  <span>Guest Account</span>
+                <div className="mb-3">
+                  <TenureBadge isGuest={true} variant="full" />
                 </div>
 
                 <p className="text-sm text-slate-400 max-w-[220px] mb-5 leading-relaxed">

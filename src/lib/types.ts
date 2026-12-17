@@ -42,6 +42,8 @@ export interface JunctionParticipant {
   cardBgColor?: string;
   role: ParticipantRole;
   userRole?: UserRole;
+  accountCreatedAt?: number;
+  isGuest?: boolean;
   isMuted?: boolean;
   isMutedByMod?: boolean;
   isSpeaking?: boolean;

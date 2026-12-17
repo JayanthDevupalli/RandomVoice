@@ -202,6 +202,7 @@ interface ParticipantProfile {
   avatar?: string;
   cardBgColor?: string;
   role?: UserRole;
+  accountCreatedAt?: number;
 }
 
 function rowToJunction(
@@ -363,6 +364,8 @@ function rowToParticipant(
     cardBgColor,
     role: row.role as JunctionParticipant["role"],
     userRole,
+    accountCreatedAt: !isGuest ? userProfile?.accountCreatedAt : undefined,
+    isGuest,
     isMuted: row.is_muted,
     isMutedByMod: Boolean(row.is_muted_by_mod),
     isSpeaking: row.is_speaking,
@@ -477,12 +480,14 @@ async function fetchJunctionWithParticipants(junctionId: string): Promise<Juncti
             ? pr.card_bg_color
             : (pr.social_links?.card_bg_color || pr.card_bg_color || "#465B73");
 
+          const parsedCreatedAt = pr.created_at ? Date.parse(pr.created_at) : NaN;
           const pInfo: ParticipantProfile = {
             username: pr.username,
             displayName: dName,
             avatar: pr.avatar,
             cardBgColor: cardBg,
             role: resolved,
+            accountCreatedAt: Number.isFinite(parsedCreatedAt) ? parsedCreatedAt : undefined,
           };
 
           profileMap[uLower] = pInfo;
@@ -887,12 +892,14 @@ export async function getAllJunctions(): Promise<Junction[]> {
             ? pr.card_bg_color
             : (pr.social_links?.card_bg_color || pr.card_bg_color || "#465B73");
 
+          const parsedCreatedAt = pr.created_at ? Date.parse(pr.created_at) : NaN;
           const pInfo: ParticipantProfile = {
             username: pr.username,
             displayName: dName,
             avatar: pr.avatar,
             cardBgColor: cardBg,
             role: resolved,
+            accountCreatedAt: Number.isFinite(parsedCreatedAt) ? parsedCreatedAt : undefined,
           };
 
           profileMap[pr.username.toLowerCase()] = pInfo;

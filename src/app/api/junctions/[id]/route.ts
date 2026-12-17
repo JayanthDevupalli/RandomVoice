@@ -166,6 +166,9 @@ export async function POST(
         }
         const userDbRole = userProfile.role || userProfile.social_links?.role || "user";
         participant.userRole = userDbRole;
+        const parsedCreatedAt = userProfile.created_at ? Date.parse(userProfile.created_at) : NaN;
+        participant.accountCreatedAt = Number.isFinite(parsedCreatedAt) ? parsedCreatedAt : undefined;
+        participant.isGuest = false;
       } else {
         // Guest user - enforced boundaries:
         // 1. ID must be prefixed with "guest_"
@@ -183,6 +186,8 @@ export async function POST(
           participant.name = generateRandomNickname();
         }
         participant.displayName = participant.name;
+        participant.accountCreatedAt = undefined;
+        participant.isGuest = true;
       }
 
       const verifiedReplaceGuestIds =

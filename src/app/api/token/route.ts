@@ -13,6 +13,7 @@ interface VerifiedProfile {
   username: string;
   userRole: string;
   isBanned: boolean;
+  createdAt: number | null;
 }
 
 async function resolveAuthenticatedProfile(request: NextRequest): Promise<{
@@ -37,11 +38,12 @@ async function resolveAuthenticatedProfile(request: NextRequest): Promise<{
 
     const { data: profile } = await supabaseAdmin
       .from("profiles")
-      .select("id, username, role, is_banned, social_links")
+      .select("id, username, role, is_banned, social_links, created_at")
       .eq("id", user.id)
       .maybeSingle();
 
     if (!profile) {
+      const authCreatedAt = user.created_at ? Date.parse(user.created_at) : NaN;
       return {
         hasAuthHeader: true,
         profile: {
@@ -49,6 +51,7 @@ async function resolveAuthenticatedProfile(request: NextRequest): Promise<{
           username: user.email?.split("@")[0] || user.id,
           userRole: "user",
           isBanned: false,
+          createdAt: Number.isFinite(authCreatedAt) ? authCreatedAt : null,
         },
       };
     }
@@ -58,6 +61,7 @@ async function resolveAuthenticatedProfile(request: NextRequest): Promise<{
       resolvedRole === "super_admin"
         ? false
         : Boolean(profile.is_banned ?? profile.social_links?.is_banned);
+    const parsedCreatedAt = profile.created_at ? Date.parse(profile.created_at) : NaN;
 
     return {
       hasAuthHeader: true,
@@ -66,6 +70,7 @@ async function resolveAuthenticatedProfile(request: NextRequest): Promise<{
         username: profile.username,
         userRole: resolvedRole,
         isBanned: resolvedBanned,
+        createdAt: Number.isFinite(parsedCreatedAt) ? parsedCreatedAt : null,
       },
     };
   } catch {
@@ -264,6 +269,8 @@ export async function GET(request: NextRequest) {
       cardBgColor,
       role: effectiveRoomRole,
       userRole: effectiveUserRole,
+      accountCreatedAt: authedProfile?.createdAt ?? null,
+      isGuest: !authedProfile,
       joinedAt: Date.now(),
     });
 

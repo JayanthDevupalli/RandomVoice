@@ -18,6 +18,7 @@ export interface HybridUser {
   bio: string;
   isRegistered: boolean;
   role: UserRole;
+  createdAt?: number;
   isBanned?: boolean;
   bannedReason?: string;
 }
@@ -77,6 +78,7 @@ function buildHybridUserFromProfile(profile: any): {
   const isUserBanned = userRole === "super_admin" ? false : Boolean(profile.is_banned ?? profile.social_links?.is_banned);
   const userBannedReason = profile.banned_reason || profile.social_links?.banned_reason || undefined;
   const displayName = profile.display_name || profile.social_links?.display_name || profile.username;
+  const parsedCreatedAt = profile.created_at ? Date.parse(profile.created_at) : NaN;
 
   return {
     hybridUser: {
@@ -90,6 +92,7 @@ function buildHybridUserFromProfile(profile: any): {
       bio: profile.bio || "",
       isRegistered: true,
       role: userRole,
+      createdAt: Number.isFinite(parsedCreatedAt) ? parsedCreatedAt : undefined,
       isBanned: isUserBanned,
       bannedReason: userBannedReason,
     },
@@ -316,6 +319,7 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
             const userBannedReason =
               updated.banned_reason || updated.social_links?.banned_reason || undefined;
             const displayName = updated.display_name || updated.social_links?.display_name || updated.username;
+            const updatedCreatedAt = updated.created_at ? Date.parse(updated.created_at) : NaN;
 
             syncGuestStorageWithProfile(updated, displayName, cardBg);
 
@@ -328,6 +332,7 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
               cardBgColor: cardBg,
               bio: updated.bio || "",
               role: userRole,
+              createdAt: Number.isFinite(updatedCreatedAt) ? updatedCreatedAt : prev.createdAt,
               isBanned: isUserBanned,
               bannedReason: userBannedReason,
             };

@@ -349,3 +349,73 @@
   content-visibility: auto;
   contain-intrinsic-size: auto 156px;
 }
+
+/* Wolf Pack Single-Species Badge Progression (Small -> Large Animations) */
+@keyframes packBreath {
+  0%, 100% {
+    transform: scale(0.96);
+  }
+  50% {
+    transform: scale(1.06);
+  }
+}
+
+@keyframes packPulseGrow {
+  0%, 100% {
+    transform: scale(0.92);
+  }
+  50% {
+    transform: scale(1.12);
+  }
+}
+
+@keyframes packApexAura {
+  0%, 100% {
+    transform: scale(0.94);
+    box-shadow: 0 0 0 0 rgba(251, 191, 36, 0.35);
+  }
+  50% {
+    transform: scale(1.14);
+    box-shadow: 0 0 12px 2px rgba(251, 191, 36, 0.45);
+  }
+}
+
+@keyframes packPopIn {
+  0% {
+    opacity: 0;
+    transform: scale(0.75) translateY(-4px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.pack-anim-breath {
+  animation: packBreath 3.2s ease-in-out infinite;
+  will-change: transform;
+}
+
+.pack-anim-grow {
+  animation: packPulseGrow 2.6s ease-in-out infinite;
+  will-change: transform;
+}
+
+.pack-anim-apex {
+  animation: packApexAura 2.2s ease-in-out infinite;
+  will-change: transform;
+}
+
+.pack-popover-in {
+  animation: packPopIn 0.16s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  transform-origin: top center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pack-anim-breath,
+  .pack-anim-grow,
+  .pack-anim-apex,
+  .pack-popover-in {
+    animation: none;
+  }
+}

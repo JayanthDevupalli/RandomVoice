@@ -89,6 +89,8 @@ import { parseMessageContent } from "@/lib/chat-utils";
 import { detectSafetyConcern, hasBlockedMaliciousLink } from "@/lib/safety-utils";
 import { RotatingVibeBanner, SafetyComposerNudge, SafeMessageText } from "@/components/safety/SafetyNudges";
 import { RoleBadge, RoleAvatarDot } from "@/components/ui/RoleBadge";
+import { TenureBadge } from "@/components/ui/TenureBadge";
+import { isGuestAccount } from "@/lib/tenure-badge";
 import {
   VectorReaction,
   EmojiReactionItem,
@@ -307,6 +309,8 @@ function LiveKitDataSync({
         cardBgColor: meta.cardBgColor || "#465B73",
         role: meta.role || "speaker",
         userRole: meta.userRole || "user",
+        accountCreatedAt: typeof meta.accountCreatedAt === "number" && meta.accountCreatedAt > 0 ? meta.accountCreatedAt : undefined,
+        isGuest: meta.isGuest !== undefined ? Boolean(meta.isGuest) : isGuestAccount({ id: meta.id, identity: rp.identity, username: meta.username }),
         isMuted: !rp.isMicrophoneEnabled,
         isMutedByMod: meta.isMutedByMod !== undefined ? Boolean(meta.isMutedByMod) : undefined,
         isSpeaking: rp.isSpeaking,
@@ -2554,6 +2558,8 @@ export function JunctionRoom({
               cardBgColor: user?.cardBgColor || guest?.cardBgColor || "#465B73",
               role: (typeof window !== "undefined" && (sessionStorage.getItem(`junction_role_${junctionId}`) as any)) || "speaker",
               userRole: myEffectiveRole,
+              accountCreatedAt: isRegistered ? user?.createdAt : undefined,
+              isGuest: !isRegistered,
               isMuted: isMutedRef.current,
               isMutedByMod: isMutedByModRef.current,
               isSpeaking: false,
@@ -3711,6 +3717,8 @@ export function JunctionRoom({
           cardBgColor: participantCardBg,
           role: (storedRole as any) || "speaker",
           userRole: myEffectiveRole,
+          accountCreatedAt: isRegistered ? user?.createdAt : undefined,
+          isGuest: !isRegistered,
           isMuted: true, // Always start MUTED by default
           isMutedByMod: storedModMuted,
           isSpeaking: false,
@@ -5193,6 +5201,8 @@ export function JunctionRoom({
           cardBgColor: user?.cardBgColor || guest?.cardBgColor || "#465B73",
           role: "speaker",
           userRole: myEffectiveRole,
+          accountCreatedAt: isRegistered ? user?.createdAt : undefined,
+          isGuest: !isRegistered,
           isMuted: isMuted,
           isMutedByMod: isMutedByMod,
           isSpeaking: isLocalSpeaking,
@@ -5282,6 +5292,8 @@ export function JunctionRoom({
             color: user?.color || guest?.color || p.color || "#6366F1",
             cardBgColor: user?.cardBgColor || guest?.cardBgColor || p.cardBgColor || "#465B73",
             userRole: myEffectiveRole,
+            accountCreatedAt: isRegistered ? user?.createdAt : undefined,
+            isGuest: !isRegistered,
             isMuted: isMuted || isMutedByMod,
             isMutedByMod,
             isSpeaking: isLocalSpeaking,
@@ -5306,6 +5318,8 @@ export function JunctionRoom({
             color: user?.color || guest?.color || existing.color || p.color || "#6366F1",
             cardBgColor: user?.cardBgColor || guest?.cardBgColor || existing.cardBgColor || p.cardBgColor || "#465B73",
             userRole: myEffectiveRole,
+            accountCreatedAt: isRegistered ? user?.createdAt : undefined,
+            isGuest: !isRegistered,
             isMuted: isMuted || isMutedByMod,
             isMutedByMod,
             isSpeaking: isLocalSpeaking,
@@ -5335,6 +5349,8 @@ export function JunctionRoom({
             avatar: p.avatar && p.avatar !== "zap" ? p.avatar : existing.avatar,
             cardBgColor: p.cardBgColor && p.cardBgColor !== "#465B73" ? p.cardBgColor : existing.cardBgColor,
             userRole: p.userRole && p.userRole !== "user" ? p.userRole : existing.userRole,
+            accountCreatedAt: p.accountCreatedAt ?? existing.accountCreatedAt,
+            isGuest: p.isGuest !== undefined ? p.isGuest : existing.isGuest,
             joinedAt: stableJoinedAt,
           });
         }
@@ -5359,6 +5375,7 @@ export function JunctionRoom({
     myIdentity,
     myDisplayName,
     myId,
+    isRegistered,
     user,
     guest,
     myEffectiveRole,
@@ -6714,6 +6731,11 @@ export function JunctionRoom({
                                   <Shield size={11} className="fill-amber-400/40 text-amber-400" />
                                 </span>
                               )}
+                              <TenureBadge
+                                accountCreatedAt={isLocal ? (isRegistered ? user?.createdAt : undefined) : participant.accountCreatedAt}
+                                isGuest={isLocal ? !isRegistered : isGuestAccount({ isGuest: participant.isGuest, id: participant.id, identity: participant.identity, username: participant.username })}
+                                variant="emoji-pill"
+                              />
                               {isLocal ? (
                                 <span className="px-2 py-0.5 rounded-full bg-indigo-500/25 text-indigo-300 border border-indigo-500/35 text-[8px] sm:text-[9px] font-extrabold tracking-wider shrink-0 shadow-xs uppercase">
                                   YOU
@@ -6800,6 +6822,8 @@ export function JunctionRoom({
                                 name: effectiveName,
                                 color: effectiveColor,
                                 userRole: effectiveRole,
+                                accountCreatedAt: isLocal ? (isRegistered ? user?.createdAt : undefined) : participant.accountCreatedAt,
+                                isGuest: isLocal ? !isRegistered : isGuestAccount({ isGuest: participant.isGuest, id: participant.id, identity: participant.identity, username: participant.username }),
                               });
                             }}
                           >
@@ -6861,6 +6885,8 @@ export function JunctionRoom({
                                 name: effectiveName,
                                 color: effectiveColor,
                                 userRole: effectiveRole,
+                                accountCreatedAt: isLocal ? (isRegistered ? user?.createdAt : undefined) : participant.accountCreatedAt,
+                                isGuest: isLocal ? !isRegistered : isGuestAccount({ isGuest: participant.isGuest, id: participant.id, identity: participant.identity, username: participant.username }),
                               });
                             }}
                           >
@@ -7183,7 +7209,13 @@ export function JunctionRoom({
 
                   const isMe = isLocalIdentity(msg.senderName) || (!!msg.senderId && (msg.senderId === guest.id || (!!user?.id && msg.senderId === user.id)));
                   const isPrivate = msg.targetIdentity !== undefined;
-                  const senderParticipant = participants.find((p) => p.identity === msg.senderName);
+                  const senderParticipant = effectiveParticipants.find(
+                    (p) =>
+                      (msg.senderId && p.id === msg.senderId) ||
+                      (msg.senderIdentity && p.identity === msg.senderIdentity) ||
+                      p.identity === msg.senderName ||
+                      p.name === msg.senderName
+                  );
                   const senderRole = isMe ? myPlatformRole : (senderParticipant?.userRole || undefined);
 
                   const prevMsg = idx > 0 ? visibleChatMessages[idx - 1] : null;
@@ -7218,6 +7250,17 @@ export function JunctionRoom({
                             <UserAvatar avatar={msg.senderAvatar} size="sm" className="!w-full !h-full" badgeRole={senderRole} />
                           </div>
                           <span className="text-[11px] font-semibold text-slate-300">{msg.senderName}</span>
+                          <TenureBadge
+                            accountCreatedAt={senderParticipant?.accountCreatedAt}
+                            isGuest={isGuestAccount({
+                              isGuest: senderParticipant?.isGuest,
+                              id: msg.senderId,
+                              identity: senderParticipant?.identity || msg.senderName,
+                              username: senderParticipant?.username,
+                            })}
+                            variant="icon"
+                            size="xs"
+                          />
                           {isPrivateRoom && isParticipantHost(senderParticipant) && (
                             <span className="flex items-center gap-0.5 px-1.5 py-0.2 rounded text-[9px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30">
                               <Shield size={8} className="fill-amber-400/40" /> Host
