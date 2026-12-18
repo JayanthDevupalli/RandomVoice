@@ -4,6 +4,7 @@ import React, { createContext, useContext, useState, useEffect, useCallback, use
 import { supabase } from "@/lib/supabase";
 import { useGuestUser } from "@/hooks/useGuestUser";
 import { generateRandomGuest } from "@/lib/guest-utils";
+import { isProfileBanned } from "@/lib/profile-constants";
 
 export type UserRole = "super_admin" | "admin" | "manager" | "user";
 
@@ -75,7 +76,7 @@ function buildHybridUserFromProfile(profile: any): {
 
   const rawRole = profile.role || profile.social_links?.role;
   const userRole = resolveUserRole(profile.username, rawRole);
-  const isUserBanned = userRole === "super_admin" ? false : Boolean(profile.is_banned ?? profile.social_links?.is_banned);
+  const isUserBanned = isProfileBanned(profile);
   const userBannedReason = profile.banned_reason || profile.social_links?.banned_reason || undefined;
   const displayName = profile.display_name || profile.social_links?.display_name || profile.username;
   const parsedCreatedAt = profile.created_at ? Date.parse(profile.created_at) : NaN;
@@ -332,10 +333,7 @@ export function UserProvider({ children }: { children: React.ReactNode }) {
 
             const rawRole = updated.role || updated.social_links?.role;
             const userRole = resolveUserRole(updated.username, rawRole);
-            const isUserBanned =
-              userRole === "super_admin"
-                ? false
-                : Boolean(updated.is_banned ?? updated.social_links?.is_banned);
+            const isUserBanned = isProfileBanned(updated);
             const userBannedReason =
               updated.banned_reason || updated.social_links?.banned_reason || undefined;
             const displayName = updated.display_name || updated.social_links?.display_name || updated.username;

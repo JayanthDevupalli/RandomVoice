@@ -4,6 +4,7 @@ import { supabase } from "@/lib/supabase";
 import { supabaseAdmin } from "@/lib/supabase-admin";
 import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
 import { checkBanEvasion, recordDeviceSession } from "@/lib/ban-evasion";
+import { isProfileBanned } from "@/lib/profile-constants";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -57,10 +58,7 @@ async function resolveAuthenticatedProfile(request: NextRequest): Promise<{
     }
 
     const resolvedRole = profile.role || profile.social_links?.role || "user";
-    const resolvedBanned =
-      resolvedRole === "super_admin"
-        ? false
-        : Boolean(profile.is_banned ?? profile.social_links?.is_banned);
+    const resolvedBanned = isProfileBanned(profile);
     const parsedCreatedAt = profile.created_at ? Date.parse(profile.created_at) : NaN;
 
     return {

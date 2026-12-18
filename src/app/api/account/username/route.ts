@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
+import { isProfileBanned } from "@/lib/profile-constants";
 import {
   invalidateJunctionsCache,
   invalidatePlatformProfileCache,
@@ -219,10 +220,7 @@ export async function PATCH(request: NextRequest) {
       return NextResponse.json({ error: "Profile not found." }, { status: 404 });
     }
 
-    const userRole = profile.role || profile.social_links?.role || "user";
-    const isBanned =
-      userRole !== "super_admin" &&
-      Boolean(profile.is_banned ?? profile.social_links?.is_banned);
+    const isBanned = isProfileBanned(profile);
     if (isBanned) {
       return NextResponse.json(
         { error: "Suspended accounts cannot change usernames." },

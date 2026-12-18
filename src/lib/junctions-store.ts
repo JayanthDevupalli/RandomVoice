@@ -1,6 +1,7 @@
 import { supabase as anonSupabase } from "./supabase";
 import { createClient } from "@supabase/supabase-js";
 import { Junction, JunctionParticipant, UserRole, UserReportRecord, WaitingGuest } from "./types";
+import { isProfileBanned } from "./profile-constants";
 import {
   kickLiveKitParticipant,
   muteLiveKitParticipant,
@@ -475,7 +476,7 @@ async function fetchJunctionWithParticipants(junctionId: string): Promise<Juncti
         if (pr.username) {
           const uLower = pr.username.toLowerCase();
           const idLower = (pr.id || "").toLowerCase();
-          const isBanned = Boolean(pr.is_banned ?? pr.social_links?.is_banned);
+          const isBanned = isProfileBanned(pr);
           if (isBanned) {
             bannedUsernames.add(uLower);
           }
@@ -890,7 +891,7 @@ export async function getAllJunctions(): Promise<Junction[]> {
 
       for (const pr of (profs as any[]) || []) {
         if (pr.username) {
-          const isBanned = Boolean(pr.is_banned ?? pr.social_links?.is_banned);
+          const isBanned = isProfileBanned(pr);
           if (isBanned) {
             bannedUsernames.add(pr.username.toLowerCase());
           }
@@ -1124,9 +1125,7 @@ export async function checkPlatformSuspension(identity?: string, id?: string): P
       }
       const { data: profile } = await query.maybeSingle();
       if (profile) {
-        const isBanned = Boolean(
-          (profile as any).is_banned ?? profile.social_links?.is_banned
-        );
+        const isBanned = isProfileBanned(profile);
         if (isBanned) return true;
       }
     } catch (e) {

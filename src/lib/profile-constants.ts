@@ -54,6 +54,22 @@ export interface ProfileRecord {
   social_links: ProfileSocialLinks;
 }
 
+export function isProfileBanned(
+  profile:
+    | {
+        role?: string | null;
+        is_banned?: boolean | null;
+        social_links?: { role?: string | null; is_banned?: boolean | null } | null;
+      }
+    | null
+    | undefined
+): boolean {
+  if (!profile) return false;
+  const rawRole = profile.role || profile.social_links?.role;
+  if (rawRole === "super_admin") return false;
+  return Boolean(profile.is_banned || profile.social_links?.is_banned);
+}
+
 export function isImageAvatarUrl(avatar?: string | null): boolean {
   if (!avatar) return false;
   return avatar.startsWith("http://") || avatar.startsWith("https://") || avatar.startsWith("data:");

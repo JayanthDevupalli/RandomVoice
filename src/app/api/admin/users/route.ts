@@ -4,16 +4,35 @@ import { supabase as anonSupabase } from "@/lib/supabase";
 import { UserRole } from "@/lib/types";
 import { kickLiveKitParticipant } from "@/lib/livekit-server";
 import { banUserFingerprints, unbanUserFingerprints } from "@/lib/ban-evasion";
+import { invalidatePlatformProfileCache } from "@/lib/junctions-store";
+import { isProfileBanned } from "@/lib/profile-constants";
 
 export const dynamic = "force-dynamic";
 
-// Service-role Supabase client with admin bypass
-function getAdminClient() {
+function getBearerToken(request: NextRequest): string | undefined {
+  const authHeader = request.headers.get("authorization");
+  return (
+    authHeader?.replace(/^Bearer\s+/i, "") ||
+    request.nextUrl.searchParams.get("token") ||
+    request.headers.get("x-supabase-token") ||
+    undefined
+  );
+}
+
+// Service-role Supabase client with admin bypass (falls back to caller-scoped client if service key is absent)
+function getAdminClient(authToken?: string) {
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL;
   if (serviceKey && url) {
     return createClient(url, serviceKey, {
       auth: { autoRefreshToken: false, persistSession: false },
+    });
+  }
+  const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY;
+  if (authToken && url && anonKey) {
+    return createClient(url, anonKey, {
+      auth: { autoRefreshToken: false, persistSession: false },
+      global: { headers: { Authorization: `Bearer ${authToken}` } },
     });
   }
   return anonSupabase;
@@ -63,9 +82,7 @@ async function fetchTargetProfile(adminClient: any, targetUserId?: string, targe
     const resolvedRole = isMain
       ? "super_admin"
       : rawRole;
-    const resolvedBanned = isMain
-      ? false
-      : Boolean(profile.is_banned ?? profile.social_links?.is_banned);
+    const resolvedBanned = isProfileBanned(profile);
 
     return {
       id: profile.id,
@@ -111,53 +128,66 @@ async function updateProfileRole(
   }
 }
 
-// Resilient ban updater (updates native columns, with seamless fallback to social_links)
+// Resilient ban updater (keeps native columns and social_links JSONB in sync, and verifies persistence)
 async function updateProfileBan(
   adminClient: any,
   target: { id?: string; username?: string },
   isBanned: boolean,
-  bannedReason?: string
+  bannedReason?: string,
+  existingLinks?: any
 ) {
   const isUuid = Boolean(target.id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(target.id));
   const filterVal = isUuid ? target.id! : (target.username || target.id || "");
+  const resolvedReason = isBanned ? (bannedReason || "Violation of YapClub Community Guidelines") : null;
+  const resolvedBannedAt = isBanned ? new Date().toISOString() : null;
 
-  // 1. Try native columns
-  const updateData: any = {
-    is_banned: isBanned,
-    banned_reason: isBanned ? (bannedReason || "Violation of YapClub Community Guidelines") : null,
-    banned_at: isBanned ? new Date().toISOString() : null,
-  };
-
-  const { error: nativeErr } = await (isUuid
-    ? adminClient.from("profiles").update(updateData).eq("id", filterVal)
-    : adminClient.from("profiles").update(updateData).ilike("username", filterVal));
-
-  // 2. If native column is missing, store in social_links JSONB
-  if (nativeErr) {
+  let currentLinks = existingLinks;
+  if (!currentLinks || typeof currentLinks !== "object") {
     const { data: prof } = await (isUuid
       ? adminClient.from("profiles").select("social_links").eq("id", filterVal).maybeSingle()
       : adminClient.from("profiles").select("social_links").ilike("username", filterVal).maybeSingle());
+    currentLinks = (prof?.social_links && typeof prof.social_links === "object") ? prof.social_links : {};
+  }
 
-    const currentLinks = (prof?.social_links && typeof prof.social_links === "object") ? prof.social_links : {};
-    const { error: fallbackErr } = await (isUuid
-      ? adminClient.from("profiles").update({
-          social_links: {
-            ...currentLinks,
-            is_banned: isBanned,
-            banned_reason: isBanned ? (bannedReason || "Violation of YapClub Community Guidelines") : null,
-            banned_at: isBanned ? new Date().toISOString() : null,
-          },
-        }).eq("id", filterVal)
-      : adminClient.from("profiles").update({
-          social_links: {
-            ...currentLinks,
-            is_banned: isBanned,
-            banned_reason: isBanned ? (bannedReason || "Violation of YapClub Community Guidelines") : null,
-            banned_at: isBanned ? new Date().toISOString() : null,
-          },
-        }).ilike("username", filterVal));
+  const updatedLinks = {
+    ...currentLinks,
+    is_banned: isBanned,
+    banned_reason: resolvedReason,
+    banned_at: resolvedBannedAt,
+  };
 
-    if (fallbackErr) throw fallbackErr;
+  const applyUpdate = async (payload: Record<string, any>) => {
+    return isUuid
+      ? adminClient.from("profiles").update(payload).eq("id", filterVal).select("id")
+      : adminClient.from("profiles").update(payload).ilike("username", filterVal).select("id");
+  };
+
+  // 1. Try native columns + social_links together so both stay synchronized
+  let res = await applyUpdate({
+    is_banned: isBanned,
+    banned_reason: resolvedReason,
+    banned_at: resolvedBannedAt,
+    social_links: updatedLinks,
+  });
+
+  // 2. If banned_reason or banned_at column is missing, try native is_banned + social_links
+  if (res.error) {
+    res = await applyUpdate({
+      is_banned: isBanned,
+      social_links: updatedLinks,
+    });
+  }
+
+  // 3. If native is_banned column itself is missing, store in social_links JSONB
+  if (res.error) {
+    res = await applyUpdate({
+      social_links: updatedLinks,
+    });
+  }
+
+  if (res.error) throw res.error;
+  if (!res.data || res.data.length === 0) {
+    throw new Error("Permission denied or profile not found while updating suspension status.");
   }
 }
 
@@ -165,7 +195,6 @@ async function verifyAdminAuth(
   request: NextRequest,
   fallbackUser?: { username?: string; role?: string }
 ): Promise<{ authorized: boolean; role?: UserRole; username?: string }> {
-  const authHeader = request.headers.get("authorization");
   const secretKey = request.headers.get("x-admin-key");
 
   // Allow server secret key if provided
@@ -174,13 +203,8 @@ async function verifyAdminAuth(
     return { authorized: true, role: "super_admin", username: "super_admin" };
   }
 
-  const token =
-    authHeader?.replace(/^Bearer\s+/i, "") ||
-    request.nextUrl.searchParams.get("token") ||
-    request.headers.get("x-supabase-token") ||
-    undefined;
-
-  const adminClient = getAdminClient();
+  const token = getBearerToken(request);
+  const adminClient = getAdminClient(token);
 
   if (token) {
     try {
@@ -221,7 +245,7 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: "Unauthorized: Staff access required" }, { status: 403 });
     }
 
-    const adminClient = getAdminClient();
+    const adminClient = getAdminClient(getBearerToken(request));
 
     const { data: profiles, error } = await adminClient
       .from("profiles")
@@ -296,9 +320,7 @@ export async function GET(request: NextRequest) {
       const resolvedRole = isMain
         ? "super_admin"
         : rawRole;
-      const resolvedBanned = isMain
-        ? false
-        : Boolean(p.is_banned ?? p.social_links?.is_banned);
+      const resolvedBanned = isProfileBanned(p);
       const cardBg = (p.card_bg_color && p.card_bg_color !== "#465B73")
         ? p.card_bg_color
         : (p.social_links?.card_bg_color || p.card_bg_color || "#465B73");
@@ -315,12 +337,23 @@ export async function GET(request: NextRequest) {
       const currentJunctionId =
         p.current_junction_id || p.social_links?.current_junction_id || latestDev?.current_junction_id || null;
 
+      const hasSourceFingerprintBan = bannedFingerprints.some(
+        (b: any) =>
+          (!b.expires_at || b.expires_at > nowIso) &&
+          (b.source_user_id === p.id ||
+            (b.source_username && p.username && b.source_username.toLowerCase() === p.username.toLowerCase()))
+      );
+
       const linkedBannedAlt =
         !resolvedBanned &&
         !isMain &&
-        userDevs.some(
-          (d: any) => activeBannedDevices.has(d.device_hash) || (d.ip_hash && activeBannedIps.has(d.ip_hash))
-        );
+        (hasSourceFingerprintBan ||
+          userDevs.some(
+            (d: any) =>
+              Boolean(d.is_banned) ||
+              activeBannedDevices.has(d.device_hash) ||
+              (d.ip_hash && activeBannedIps.has(d.ip_hash))
+          ));
 
       return {
         id: p.id,
@@ -340,7 +373,10 @@ export async function GET(request: NextRequest) {
       };
     });
 
-    return NextResponse.json({ users: normalized, guestSessions: guestSessions.slice(0, 100) });
+    return NextResponse.json(
+      { users: normalized, guestSessions: guestSessions.slice(0, 100) },
+      { headers: { "Cache-Control": "no-store, no-cache, must-revalidate" } }
+    );
   } catch (err: any) {
     console.error("Admin users GET error:", err);
     return NextResponse.json({ error: err.message }, { status: 500 });
@@ -385,7 +421,7 @@ export async function PATCH(request: NextRequest) {
       return NextResponse.json({ error: "Missing required parameters" }, { status: 400 });
     }
 
-    const adminClient = getAdminClient();
+    const adminClient = getAdminClient(getBearerToken(request));
 
     // Determine caller clearance from verified session
     const isCallerMainAdmin = auth.role === "super_admin";
@@ -539,6 +575,7 @@ export async function PATCH(request: NextRequest) {
         role,
         targetProfile.social_links
       );
+      invalidatePlatformProfileCache([targetProfile.username, targetProfile.id]);
 
       // Non-blocking realtime broadcast
       try {
@@ -602,8 +639,10 @@ export async function PATCH(request: NextRequest) {
         adminClient,
         { id: targetProfile.id, username: targetProfile.username },
         Boolean(isBanned),
-        bannedReason
+        bannedReason,
+        targetProfile.social_links
       );
+      invalidatePlatformProfileCache([targetProfile.username, targetProfile.id]);
 
       // Ban or unban associated device & IP fingerprints to stop alt-account / guest evasion
       if (isBanned) {
@@ -710,7 +749,9 @@ export async function PATCH(request: NextRequest) {
         message: isBanned
           ? `User @${targetProfile.username} has been suspended.`
           : `User @${targetProfile.username} suspension has been lifted.`,
-        is_banned: isBanned,
+        is_banned: Boolean(isBanned),
+        banned_reason: isBanned ? (bannedReason || "Violation of YapClub Community Guidelines") : null,
+        linked_banned_alt: false,
       });
     }
 
@@ -802,7 +843,7 @@ export async function DELETE(request: NextRequest) {
       return NextResponse.json({ error: "Unauthorized: Admin privileges required to delete accounts." }, { status: 403 });
     }
 
-    const adminClient = getAdminClient();
+    const adminClient = getAdminClient(getBearerToken(request));
     const targetProfile = await fetchTargetProfile(adminClient, targetUserId || undefined, targetUsername || undefined);
 
     if (!targetProfile) {

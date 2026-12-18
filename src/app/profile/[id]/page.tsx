@@ -25,7 +25,7 @@ import { UserAvatar } from "@/components/ui/UserAvatar";
 import { isImageAvatarUrl } from "@/lib/profile-constants";
 import { socialService } from "@/lib/social-service";
 import { stripExifAndSanitizeImage } from "@/lib/image-privacy";
-import { ProfileRecord, isProfileUuid } from "@/lib/profile-constants";
+import { ProfileRecord, isProfileUuid, isProfileBanned } from "@/lib/profile-constants";
 import {
   ArrowLeft,
   Ban,
@@ -274,7 +274,7 @@ export default function ProfilePage({ params: propParams }: { params?: { id: str
             avatar: data.avatar || "sparkles",
             bio: data.bio || "",
             role: userRole,
-            is_banned: userRole === "super_admin" ? false : Boolean(data.is_banned ?? safeSocialLinks?.is_banned),
+            is_banned: isProfileBanned(data),
             card_bg_color: cardBg,
             isGuestProfile: false,
           });

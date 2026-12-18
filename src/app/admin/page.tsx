@@ -226,14 +226,17 @@ export default function AdminPortalPage() {
     try {
       const headers = await getAuthHeaders();
       const [usersRes, roomsRes, reportsRes] = await Promise.all([
-        fetch("/api/admin/users", { headers }),
-        fetch("/api/admin/rooms", { headers }),
-        fetch("/api/admin/reports", { headers }),
+        fetch("/api/admin/users", { headers, cache: "no-store" }),
+        fetch("/api/admin/rooms", { headers, cache: "no-store" }),
+        fetch("/api/admin/reports", { headers, cache: "no-store" }),
       ]);
 
       if (usersRes.ok) {
         const uData = await usersRes.json();
         setUsers(uData.users || []);
+      } else {
+        const errData = await usersRes.json().catch(() => ({}));
+        showToast("error", errData.error || "Failed to load user list");
       }
       if (roomsRes.ok) {
         const rData = await roomsRes.json();
@@ -301,35 +304,12 @@ export default function AdminPortalPage() {
     }
   };
 
-  // Handle Ban / Unban
+  // Handle Ban / Unban (wait for server confirmation before showing success or closing modal)
   const handleToggleBan = async (targetUserId: string, shouldBan: boolean, reason?: string) => {
-    setPendingAction(null);
+    if (isSubmittingAction) return;
 
     const targetUser = users.find((u) => u.id === targetUserId);
     const targetUsername = targetUser?.username?.toLowerCase();
-
-    const prevUsers = [...users];
-    setUsers((prev) =>
-      prev.map((u) =>
-        u.id === targetUserId
-          ? { ...u, is_banned: shouldBan, banned_reason: shouldBan ? reason : undefined }
-          : u
-      )
-    );
-
-    // Optimistically clean up room-level bans for this user so they don't linger
-    if (targetUsername) {
-      setRooms((prev) =>
-        prev.map((r) => ({
-          ...r,
-          bannedIdentities: (r.bannedIdentities || []).filter(
-            (b) => (b || "").trim().toLowerCase() !== targetUsername
-          ),
-        }))
-      );
-    }
-
-    showToast("success", shouldBan ? "User account suspended" : "User suspension lifted");
 
     try {
       setIsSubmittingAction(true);
@@ -337,6 +317,7 @@ export default function AdminPortalPage() {
       const res = await fetch("/api/admin/users", {
         method: "PATCH",
         headers,
+        cache: "no-store",
         body: JSON.stringify({
           targetUserId,
           action: "toggle_ban",
@@ -350,8 +331,39 @@ export default function AdminPortalPage() {
       if (!res.ok) {
         throw new Error(data.error || "Failed to toggle ban status");
       }
+
+      const confirmedBanned = typeof data.is_banned === "boolean" ? data.is_banned : shouldBan;
+
+      setUsers((prev) =>
+        prev.map((u) =>
+          u.id === targetUserId
+            ? {
+                ...u,
+                is_banned: confirmedBanned,
+                banned_reason: confirmedBanned ? (data.banned_reason || reason) : undefined,
+                linked_banned_alt: confirmedBanned ? u.linked_banned_alt : false,
+              }
+            : u
+        )
+      );
+
+      if (targetUsername) {
+        setRooms((prev) =>
+          prev.map((r) => ({
+            ...r,
+            bannedIdentities: (r.bannedIdentities || []).filter(
+              (b) => (b || "").trim().toLowerCase() !== targetUsername
+            ),
+          }))
+        );
+      }
+
+      setPendingAction(null);
+      showToast(
+        "success",
+        data.message || (confirmedBanned ? "User account suspended" : "User suspension lifted")
+      );
     } catch (err: any) {
-      setUsers(prevUsers);
       showToast("error", err.message || "Failed to update ban status");
     } finally {
       setIsSubmittingAction(false);
@@ -522,9 +534,9 @@ export default function AdminPortalPage() {
     }
   };
 
-  // Moderation Desk: Platform Banned Users
+  // Moderation Desk: Platform Banned or Device-Blocked Users
   const platformBannedUsers = useMemo(() => {
-    return users.filter((u) => u.is_banned);
+    return users.filter((u) => u.is_banned || u.linked_banned_alt);
   }, [users]);
 
   // Fast lookup set of platform-suspended usernames
@@ -1600,26 +1612,44 @@ export default function AdminPortalPage() {
                       {/* Action buttons (Ban / Delete) */}
                       {!isThisUserMainAdmin && (
                         <div className="flex items-center gap-1.5 shrink-0">
-                          {/* Ban Button (Admins Only) */}
+                          {/* Ban / Unblock Buttons (Admins Only) */}
                           {canSuspendPlatformUser(u) && (
-                            <button
-                              onClick={() => {
-                                setPendingAction({
-                                  type: "toggle_ban",
-                                  targetId: u.id,
-                                  targetName: u.username,
-                                  newBanState: !u.is_banned,
-                                });
-                              }}
-                              className={`p-2 rounded-xl text-xs font-semibold flex items-center gap-1 transition-colors ${
-                                u.is_banned
-                                  ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
-                                  : "bg-rose-500/15 text-rose-300 border border-rose-500/30"
-                              }`}
-                              title={u.is_banned ? "Lift Ban" : "Suspend Account"}
-                            >
-                              {u.is_banned ? <Unlock size={13} /> : <Ban size={13} />}
-                            </button>
+                            <>
+                              {!u.is_banned && u.linked_banned_alt && (
+                                <button
+                                  onClick={() => {
+                                    setPendingAction({
+                                      type: "toggle_ban",
+                                      targetId: u.id,
+                                      targetName: u.username,
+                                      newBanState: false,
+                                    });
+                                  }}
+                                  className="p-2 rounded-xl text-xs font-semibold flex items-center gap-1 transition-colors bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                                  title="Unblock Device / Lift Restrictions"
+                                >
+                                  <Unlock size={13} />
+                                </button>
+                              )}
+                              <button
+                                onClick={() => {
+                                  setPendingAction({
+                                    type: "toggle_ban",
+                                    targetId: u.id,
+                                    targetName: u.username,
+                                    newBanState: !u.is_banned,
+                                  });
+                                }}
+                                className={`p-2 rounded-xl text-xs font-semibold flex items-center gap-1 transition-colors ${
+                                  u.is_banned
+                                    ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                                    : "bg-rose-500/15 text-rose-300 border border-rose-500/30"
+                                }`}
+                                title={u.is_banned ? "Lift Ban" : "Suspend Account"}
+                              >
+                                {u.is_banned ? <Unlock size={13} /> : <Ban size={13} />}
+                              </button>
+                            </>
                           )}
 
                           {/* Delete Account */}
@@ -1833,33 +1863,52 @@ export default function AdminPortalPage() {
                               {!isThisUserMainAdmin && (
                                 <>
                                   {canSuspendPlatformUser(u) && (
-                                    <button
-                                      onClick={() => {
-                                        setPendingAction({
-                                          type: "toggle_ban",
-                                          targetId: u.id,
-                                          targetName: u.username,
-                                          newBanState: !u.is_banned,
-                                        });
-                                      }}
-                                      className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer ${
-                                        u.is_banned
-                                          ? "bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/20"
-                                          : "bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/20"
-                                      }`}
-                                    >
-                                      {u.is_banned ? (
-                                        <>
+                                    <>
+                                      {!u.is_banned && u.linked_banned_alt && (
+                                        <button
+                                          onClick={() => {
+                                            setPendingAction({
+                                              type: "toggle_ban",
+                                              targetId: u.id,
+                                              targetName: u.username,
+                                              newBanState: false,
+                                            });
+                                          }}
+                                          className="px-2.5 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1 transition-colors cursor-pointer bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/20"
+                                          title="Clear device/IP block and restore normal access"
+                                        >
                                           <Unlock size={12} />
-                                          <span>Lift Ban</span>
-                                        </>
-                                      ) : (
-                                        <>
-                                          <Ban size={12} />
-                                          <span>Suspend</span>
-                                        </>
+                                          <span>Unblock</span>
+                                        </button>
                                       )}
-                                    </button>
+                                      <button
+                                        onClick={() => {
+                                          setPendingAction({
+                                            type: "toggle_ban",
+                                            targetId: u.id,
+                                            targetName: u.username,
+                                            newBanState: !u.is_banned,
+                                          });
+                                        }}
+                                        className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer ${
+                                          u.is_banned
+                                            ? "bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/20"
+                                            : "bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/20"
+                                        }`}
+                                      >
+                                        {u.is_banned ? (
+                                          <>
+                                            <Unlock size={12} />
+                                            <span>Lift Ban</span>
+                                          </>
+                                        ) : (
+                                          <>
+                                            <Ban size={12} />
+                                            <span>Suspend</span>
+                                          </>
+                                        )}
+                                      </button>
+                                    </>
                                   )}
 
                                   {(isMainAdmin || isStaffAdmin) && (
@@ -2204,7 +2253,7 @@ export default function AdminPortalPage() {
                                   {bannedUser.displayName || bannedUser.username}
                                 </span>
                                 <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/30 shrink-0 uppercase">
-                                  Suspended
+                                  {bannedUser.is_banned ? "Suspended" : "Device Blocked"}
                                 </span>
                               </div>
                               <div className="text-xs text-slate-400 font-mono">@{bannedUser.username}</div>

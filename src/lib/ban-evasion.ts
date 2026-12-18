@@ -274,11 +274,62 @@ export async function unbanUserFingerprints(params: { userId?: string; username?
   const { userId, username } = params;
   if (!userId && !username) return;
   try {
+    const deviceHashes = new Set<string>();
+    const ipHashes = new Set<string>();
+
     if (userId) {
+      const [{ data: sessions }, { data: prof }] = await Promise.all([
+        supabaseAdmin
+          .from("device_sessions")
+          .select("device_hash, ip_hash")
+          .eq("user_id", userId),
+        supabaseAdmin
+          .from("profiles")
+          .select("social_links")
+          .eq("id", userId)
+          .maybeSingle(),
+      ]);
+
+      if (sessions) {
+        for (const s of sessions) {
+          if (s.device_hash) deviceHashes.add(s.device_hash);
+          if (s.ip_hash) ipHashes.add(s.ip_hash);
+        }
+      }
+      if (prof?.social_links?.last_device_hash) {
+        deviceHashes.add(prof.social_links.last_device_hash);
+      }
+      if (prof?.social_links?.last_ip_hash) {
+        ipHashes.add(prof.social_links.last_ip_hash);
+      }
+
       await supabaseAdmin.from("banned_fingerprints").delete().eq("source_user_id", userId);
       await supabaseAdmin.from("device_sessions").update({ is_banned: false }).eq("user_id", userId);
-    } else if (username) {
+    }
+
+    if (username) {
       await supabaseAdmin.from("banned_fingerprints").delete().ilike("source_username", username);
+    }
+
+    if (deviceHashes.size > 0) {
+      const deviceList = Array.from(deviceHashes);
+      await supabaseAdmin
+        .from("banned_fingerprints")
+        .delete()
+        .eq("ban_type", "device")
+        .in("hash_value", deviceList);
+      await supabaseAdmin
+        .from("device_sessions")
+        .update({ is_banned: false })
+        .in("device_hash", deviceList);
+    }
+
+    if (ipHashes.size > 0) {
+      await supabaseAdmin
+        .from("banned_fingerprints")
+        .delete()
+        .eq("ban_type", "ip")
+        .in("hash_value", Array.from(ipHashes));
     }
   } catch (e) {
     console.warn("unbanUserFingerprints warning:", e);
