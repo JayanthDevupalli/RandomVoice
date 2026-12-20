@@ -241,9 +241,7 @@ export function MusicModal({
   };
 
   const handlePlayTrack = (track: MusicTrack) => {
-    if (!isDJ && isDJFree) {
-      onClaimAux();
-    }
+    // onSelectTrack atomically claims AUX and broadcasts music_track_change
     onSelectTrack(track);
     setToastMessage(`Now playing: ${track.title}`);
     setTimeout(() => setToastMessage(null), 3000);
@@ -271,10 +269,7 @@ export function MusicModal({
       return;
     }
 
-    if (!isDJ && isDJFree) {
-      onClaimAux();
-    }
-
+    // onSelectTrack atomically claims AUX and broadcasts music_track_change
     const title = customTitle.trim() || `YouTube Track (${videoId.substring(0, 6)}...)`;
     const newTrack: MusicTrack = {
       id: videoId,

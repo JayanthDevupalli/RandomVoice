@@ -33,6 +33,9 @@ interface MusicDeckProps {
   isDeafened?: boolean;
   isRoomMinimized?: boolean;
   isRegistered?: boolean;
+  hasJoinedMusic?: boolean;
+  onJoinMusic?: () => void;
+  onLeaveMusic?: () => void;
   onToggleExpand: () => void;
   onOpenMusicModal: (tab?: "playlists" | "youtube" | "queue") => void;
   onSaveTrack?: (track: MusicTrack) => void;
@@ -62,6 +65,9 @@ export const MusicDeck = React.memo(function MusicDeck({
   isDeafened = false,
   isRoomMinimized = false,
   isRegistered = false,
+  hasJoinedMusic = true,
+  onJoinMusic,
+  onLeaveMusic,
   onToggleExpand,
   onOpenMusicModal,
   onSaveTrack,
@@ -88,7 +94,15 @@ export const MusicDeck = React.memo(function MusicDeck({
 
   // YouTube player state
   const playerRef = useRef<any>(null);
+  const playerHostWrapperRef = useRef<HTMLDivElement | null>(null);
   const activeVideoIdRef = useRef<string>("");
+  const musicStateRef = useRef(musicState);
+  musicStateRef.current = musicState;
+  const localVolumeRef = useRef(localVolume);
+  localVolumeRef.current = localVolume;
+  const initRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoplayCheckTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastSeekTimeRef = useRef<number>(0);
   const onTogglePlaybackRef = useRef(onTogglePlayback);
   onTogglePlaybackRef.current = onTogglePlayback;
   const onHeartbeatSyncRef = useRef(onHeartbeatSync);
@@ -128,6 +142,8 @@ export const MusicDeck = React.memo(function MusicDeck({
 
   const isAuxHolderRef = useRef(isAuxHolder);
   isAuxHolderRef.current = isAuxHolder;
+  const isAuxFreeRef = useRef(isAuxFree);
+  isAuxFreeRef.current = isAuxFree;
   const canControlPlaybackRef = useRef(canControlPlayback);
   canControlPlaybackRef.current = canControlPlayback;
 
@@ -146,6 +162,8 @@ export const MusicDeck = React.memo(function MusicDeck({
 
   // Effective muted state (local mute OR room deafened)
   const isEffectiveMuted = isLocalMuted || isDeafened;
+  const isEffectiveMutedRef = useRef(isEffectiveMuted);
+  isEffectiveMutedRef.current = isEffectiveMuted;
 
   // Sync volume to YouTube Player
   useEffect(() => {
@@ -183,40 +201,104 @@ export const MusicDeck = React.memo(function MusicDeck({
 
   const videoId = musicState.isActive && musicState.currentTrack?.id ? musicState.currentTrack.id : "";
 
-  // Initialize or update YouTube Player seamlessly without destroying container
+  const clearAutoplayCheck = useCallback(() => {
+    if (autoplayCheckTimerRef.current) {
+      clearTimeout(autoplayCheckTimerRef.current);
+      autoplayCheckTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleAutoplayCheck = useCallback((target: any) => {
+    clearAutoplayCheck();
+    autoplayCheckTimerRef.current = setTimeout(() => {
+      try {
+        if (!musicStateRef.current.isPlaying) return;
+        const pState = target?.getPlayerState?.();
+        // YT.PlayerState: -1=UNSTARTED, 0=ENDED, 1=PLAYING, 2=PAUSED, 3=BUFFERING, 5=CUED
+        if (pState === -1 || pState === 5 || pState === 2) {
+          setAutoplayBlocked(true);
+        }
+      } catch {}
+    }, 1500);
+  }, [clearAutoplayCheck]);
+
+  // Destroy YouTube player cleanly on component unmount
   useEffect(() => {
-    if (!videoId) {
-      // Pause or stop playback if active track is cleared
-      if (playerRef.current && isPlayerReady) {
+    return () => {
+      clearAutoplayCheck();
+      if (initRetryTimerRef.current) {
+        clearTimeout(initRetryTimerRef.current);
+        initRetryTimerRef.current = null;
+      }
+      if (playerRef.current) {
+        try {
+          playerRef.current.destroy();
+        } catch {}
+        playerRef.current = null;
+      }
+    };
+  }, [clearAutoplayCheck]);
+
+  // Initialize or update YouTube Player ONLY when videoId or hasJoinedMusic changes
+  // (Never recreate/destroy on heartbeats, volume, mute, or play/pause updates!)
+  useEffect(() => {
+    if (initRetryTimerRef.current) {
+      clearTimeout(initRetryTimerRef.current);
+      initRetryTimerRef.current = null;
+    }
+
+    // If user hasn't joined music (opt-in) or there is no active track, do NOT run audio
+    if (!videoId || !hasJoinedMusic) {
+      clearAutoplayCheck();
+      setAutoplayBlocked(false);
+      if (!videoId) {
+        setCurrentTime(0);
+        setDuration(0);
+      }
+      if (playerRef.current) {
         try {
           playerRef.current.pauseVideo?.();
         } catch {}
+        if (!hasJoinedMusic) {
+          try {
+            playerRef.current.destroy?.();
+          } catch {}
+          playerRef.current = null;
+          setIsPlayerReady(false);
+          activeVideoIdRef.current = "";
+        }
       }
-      activeVideoIdRef.current = "";
+      if (!videoId) {
+        activeVideoIdRef.current = "";
+      }
       return;
     }
 
     let destroyed = false;
 
-    // If player already exists and videoId changes, smoothly load the new video without rebuilding iframe!
-    if (playerRef.current && isPlayerReady && typeof playerRef.current.loadVideoById === "function") {
+    // If player already exists and videoId changes, smoothly load the new video without rebuilding iframe
+    if (playerRef.current && typeof playerRef.current.loadVideoById === "function" && activeVideoIdRef.current) {
       if (activeVideoIdRef.current !== videoId) {
         activeVideoIdRef.current = videoId;
-        const isLive = Boolean(musicState.currentTrack?.isLive);
+        const latestState = musicStateRef.current;
+        const isLive = Boolean(latestState.currentTrack?.isLive);
         const now = Date.now();
-        const elapsed = musicState.isPlaying
-          ? (now - (musicState.lastSyncTime || now)) / 1000
+        const elapsed = latestState.isPlaying
+          ? (now - (latestState.lastSyncTime || now)) / 1000
           : 0;
-        const expectedTime = Math.max(0, (musicState.seekTime || 0) + elapsed);
+        const expectedTime = Math.max(0, (latestState.seekTime || 0) + elapsed);
 
         try {
+          setAutoplayBlocked(false);
           if (isLive) {
             playerRef.current.loadVideoById({ videoId });
           } else {
             playerRef.current.loadVideoById({ videoId, startSeconds: expectedTime });
           }
-          if (!musicState.isPlaying) {
+          if (!latestState.isPlaying) {
             playerRef.current.pauseVideo?.();
+          } else {
+            scheduleAutoplayCheck(playerRef.current);
           }
         } catch (err) {
           console.warn("Smooth video load notice:", err);
@@ -225,16 +307,16 @@ export const MusicDeck = React.memo(function MusicDeck({
       return;
     }
 
-    // First-time player initialization
+    // First-time player initialization (or re-init after leaving/rejoining music)
     const initPlayer = () => {
       if (destroyed) return;
       if (!window.YT || !window.YT.Player) {
-        setTimeout(initPlayer, 150);
+        initRetryTimerRef.current = setTimeout(initPlayer, 150);
         return;
       }
 
-      const container = document.getElementById("yapclub_yt_player_host");
-      if (!container || destroyed) return;
+      const wrapper = playerHostWrapperRef.current;
+      if (!wrapper || destroyed) return;
 
       try {
         if (playerRef.current) {
@@ -244,12 +326,20 @@ export const MusicDeck = React.memo(function MusicDeck({
           playerRef.current = null;
         }
 
-        activeVideoIdRef.current = videoId;
+        // Always mount a fresh host element so YT.Player never hits a stale/replaced DOM node
+        wrapper.innerHTML = "";
+        const hostEl = document.createElement("div");
+        hostEl.id = "yapclub_yt_player_host";
+        hostEl.className = "w-full h-full";
+        wrapper.appendChild(hostEl);
 
-        playerRef.current = new window.YT.Player("yapclub_yt_player_host", {
+        activeVideoIdRef.current = videoId;
+        setIsPlayerReady(false);
+
+        playerRef.current = new window.YT.Player(hostEl, {
           videoId,
           playerVars: {
-            autoplay: 1,
+            autoplay: musicStateRef.current.isPlaying ? 1 : 0,
             controls: 1,
             modestbranding: 1,
             rel: 0,
@@ -262,10 +352,17 @@ export const MusicDeck = React.memo(function MusicDeck({
               if (destroyed) return;
               setIsPlayerReady(true);
               const target = event.target;
-              target.setVolume(isEffectiveMuted ? 0 : localVolume);
-              if (isEffectiveMuted) target.mute();
+              const latestState = musicStateRef.current;
+              const muted = isEffectiveMutedRef.current;
+              const vol = localVolumeRef.current;
 
-              const isLive = Boolean(musicState.currentTrack?.isLive);
+              try {
+                target.setVolume(muted ? 0 : vol);
+                if (muted) target.mute();
+                else target.unMute();
+              } catch {}
+
+              const isLive = Boolean(latestState.currentTrack?.isLive);
 
               if (isLive) {
                 try {
@@ -274,21 +371,27 @@ export const MusicDeck = React.memo(function MusicDeck({
                 } catch {}
               } else {
                 const now = Date.now();
-                const elapsed = musicState.isPlaying
-                  ? (now - (musicState.lastSyncTime || now)) / 1000
+                const elapsed = latestState.isPlaying
+                  ? (now - (latestState.lastSyncTime || now)) / 1000
                   : 0;
-                const expectedTime = Math.max(0, (musicState.seekTime || 0) + elapsed);
-                target.seekTo(expectedTime, true);
+                const expectedTime = Math.max(0, (latestState.seekTime || 0) + elapsed);
+                try {
+                  target.seekTo(expectedTime, true);
+                  lastSeekTimeRef.current = now;
+                } catch {}
               }
 
-              if (musicState.isPlaying) {
+              if (latestState.isPlaying) {
                 try {
                   target.playVideo();
+                  scheduleAutoplayCheck(target);
                 } catch {
                   setAutoplayBlocked(true);
                 }
               } else {
-                target.pauseVideo();
+                try {
+                  target.pauseVideo();
+                } catch {}
               }
 
               try {
@@ -296,36 +399,46 @@ export const MusicDeck = React.memo(function MusicDeck({
               } catch {}
             },
             onStateChange: (event: any) => {
+              if (destroyed) return;
               // YT.PlayerState: 0=ENDED, 1=PLAYING, 2=PAUSED
               const state = event.data;
               const target = event.target;
               const currentPos = target?.getCurrentTime?.() || 0;
+              const latestState = musicStateRef.current;
 
               if (state === 0) {
-                // Track finished! Auto-advance to next song in queue if available
-                if (onAutoAdvanceQueueRef.current) {
+                clearAutoplayCheck();
+                // Only DJ (or any peer when AUX is free) auto-advances queue
+                if ((isAuxHolderRef.current || isAuxFreeRef.current) && onAutoAdvanceQueueRef.current) {
                   onAutoAdvanceQueueRef.current();
-                } else if (canControlPlaybackRef.current) {
+                } else if (isAuxHolderRef.current || isAuxFreeRef.current) {
                   onTogglePlaybackRef.current(false, 0);
                 }
               } else if (state === 1) {
+                clearAutoplayCheck();
                 setAutoplayBlocked(false);
-                if (isAuxHolderRef.current && !musicState.isPlaying) {
+                if (isAuxHolderRef.current && !latestState.isPlaying) {
                   onTogglePlaybackRef.current(true, currentPos);
                 }
               } else if (state === 2) {
-                if (isAuxHolderRef.current && musicState.isPlaying) {
+                if (isAuxHolderRef.current && latestState.isPlaying) {
                   onTogglePlaybackRef.current(false, currentPos);
                 }
               }
             },
             onError: (event: any) => {
+              if (destroyed) return;
               const code = event.data;
               console.warn("YouTube player error code:", code);
               if (code === 100 || code === 101 || code === 150) {
-                setPlaybackNotice("This track is restricted by YouTube publisher for embeds. Skipping...");
+                setPlaybackNotice(
+                  isAuxHolderRef.current
+                    ? "This track is restricted by YouTube publisher for embeds. Skipping..."
+                    : "This track couldn't be played on your device (embed restricted)."
+                );
                 setTimeout(() => setPlaybackNotice(null), 4000);
-                if (onAutoAdvanceQueueRef.current) {
+                // Only the DJ should auto-skip for the whole room
+                if (isAuxHolderRef.current && onAutoAdvanceQueueRef.current) {
                   setTimeout(() => {
                     onAutoAdvanceQueueRef.current?.();
                   }, 1200);
@@ -343,39 +456,51 @@ export const MusicDeck = React.memo(function MusicDeck({
 
     return () => {
       destroyed = true;
+      if (initRetryTimerRef.current) {
+        clearTimeout(initRetryTimerRef.current);
+        initRetryTimerRef.current = null;
+      }
+      clearAutoplayCheck();
     };
-  }, [videoId, isPlayerReady, isEffectiveMuted, localVolume, musicState.isPlaying, musicState.currentTrack?.isLive, musicState.lastSyncTime, musicState.seekTime]);
+  }, [videoId, hasJoinedMusic, clearAutoplayCheck, scheduleAutoplayCheck]);
 
   // Synchronize playback state changes from room
   useEffect(() => {
-    if (!playerRef.current || !isPlayerReady) return;
+    if (!playerRef.current || !isPlayerReady || !hasJoinedMusic) return;
 
     try {
       if (musicState.isPlaying) {
         playerRef.current.playVideo();
+        scheduleAutoplayCheck(playerRef.current);
       } else {
+        clearAutoplayCheck();
+        setAutoplayBlocked(false);
         playerRef.current.pauseVideo();
       }
 
-      // Gentle drift correction for listeners to stay locked to DJ head
+      // Gentle drift correction for listeners ONLY when actively playing (never during buffering/unstarted)
       if (!isAuxHolder && !musicState.currentTrack?.isLive) {
-        const now = Date.now();
-        const elapsed = musicState.isPlaying
-          ? (now - (musicState.lastSyncTime || now)) / 1000
-          : 0;
-        const expectedTime = Math.max(0, (musicState.seekTime || 0) + elapsed);
-        const actualTime = playerRef.current.getCurrentTime?.() || 0;
+        const pState = playerRef.current.getPlayerState?.();
+        if (pState === 1) {
+          const now = Date.now();
+          const elapsed = musicState.isPlaying
+            ? (now - (musicState.lastSyncTime || now)) / 1000
+            : 0;
+          const expectedTime = Math.max(0, (musicState.seekTime || 0) + elapsed);
+          const actualTime = playerRef.current.getCurrentTime?.() || 0;
 
-        if (Math.abs(actualTime - expectedTime) > 1.2) {
-          playerRef.current.seekTo(expectedTime, true);
+          if (Math.abs(actualTime - expectedTime) > 2.5 && now - lastSeekTimeRef.current > 4500) {
+            playerRef.current.seekTo(expectedTime, true);
+            lastSeekTimeRef.current = now;
+          }
         }
       }
     } catch (e) {}
-  }, [musicState.isPlaying, musicState.seekTime, musicState.lastSyncTime, isPlayerReady, isAuxHolder, musicState.currentTrack?.isLive]);
+  }, [musicState.isPlaying, musicState.seekTime, musicState.lastSyncTime, isPlayerReady, isAuxHolder, musicState.currentTrack?.isLive, hasJoinedMusic, scheduleAutoplayCheck, clearAutoplayCheck]);
 
   // Periodic heartbeat broadcast from AUX holder to all peers (every 3 seconds)
   useEffect(() => {
-    if (!isAuxHolder || !musicState.isPlaying || !isPlayerReady) return;
+    if (!isAuxHolder || !musicState.isPlaying || !isPlayerReady || !hasJoinedMusic) return;
 
     const heartbeatTimer = setInterval(() => {
       if (playerRef.current && typeof playerRef.current.getCurrentTime === "function") {
@@ -387,13 +512,13 @@ export const MusicDeck = React.memo(function MusicDeck({
     }, 3000);
 
     return () => clearInterval(heartbeatTimer);
-  }, [isAuxHolder, musicState.isPlaying, isPlayerReady]);
+  }, [isAuxHolder, musicState.isPlaying, isPlayerReady, hasJoinedMusic]);
 
   // Track progress ticker & continuous listener drift correction (every 1000ms)
   useEffect(() => {
     if (progressIntervalRef.current) clearInterval(progressIntervalRef.current);
 
-    if (musicState.isPlaying && isPlayerReady) {
+    if (musicState.isPlaying && isPlayerReady && hasJoinedMusic) {
       progressIntervalRef.current = setInterval(() => {
         if (!playerRef.current) return;
         // Skip UI progress updates while tab is hidden in background
@@ -401,24 +526,27 @@ export const MusicDeck = React.memo(function MusicDeck({
         try {
           const current = playerRef.current.getCurrentTime?.() || 0;
           const dur = playerRef.current.getDuration?.() || 0;
+          const pState = playerRef.current.getPlayerState?.();
           if (typeof document === "undefined" || !document.hidden) {
             setCurrentTime(current);
             if (dur > 0) setDuration(dur);
           }
 
-          // Listeners: Check drift to stay in lock-step
-          if (!isAuxHolder) {
+          // Listeners: Only drift-correct when actively PLAYING (state === 1) with cooldown
+          if (!isAuxHolder && pState === 1) {
+            const now = Date.now();
             const isLive = Boolean(musicState.currentTrack?.isLive);
             if (isLive) {
-              if (dur > 0 && dur - current > 4) {
+              if (dur > 0 && dur - current > 6 && now - lastSeekTimeRef.current > 4500) {
                 playerRef.current.seekTo(dur, true);
+                lastSeekTimeRef.current = now;
               }
             } else {
-              const now = Date.now();
               const elapsed = (now - (musicState.lastSyncTime || now)) / 1000;
               const expectedTime = Math.max(0, (musicState.seekTime || 0) + elapsed);
-              if (Math.abs(current - expectedTime) > 1.2) {
+              if (Math.abs(current - expectedTime) > 2.5 && now - lastSeekTimeRef.current > 4500) {
                 playerRef.current.seekTo(expectedTime, true);
+                lastSeekTimeRef.current = now;
               }
             }
           }
@@ -429,7 +557,7 @@ export const MusicDeck = React.memo(function MusicDeck({
     return () => {
       if (progressIntervalRef.current) clearInterval(progressIntervalRef.current);
     };
-  }, [musicState.isPlaying, musicState.lastSyncTime, musicState.seekTime, musicState.currentTrack?.isLive, isPlayerReady, isAuxHolder]);
+  }, [musicState.isPlaying, musicState.lastSyncTime, musicState.seekTime, musicState.currentTrack?.isLive, isPlayerReady, isAuxHolder, hasJoinedMusic]);
 
   const formatSeconds = (sec: number) => {
     if (!sec || isNaN(sec) || sec <= 0) return "0:00";
@@ -531,7 +659,7 @@ export const MusicDeck = React.memo(function MusicDeck({
         className={
           isMusicActive && isExpanded && !isRoomMinimized
             ? "relative z-30 w-full max-w-4xl mx-auto px-2 sm:px-4 mt-2 sm:mt-4 mb-2.5 sm:mb-3 block animate-in fade-in zoom-in-95 duration-200"
-            : "w-0 h-0 overflow-hidden opacity-0 pointer-events-none absolute -z-50"
+            : "fixed -bottom-[320px] -right-[320px] w-[240px] h-[135px] overflow-hidden opacity-[0.01] pointer-events-none -z-50"
         }
         aria-hidden={!isMusicActive || !isExpanded || isRoomMinimized}
       >
@@ -574,14 +702,26 @@ export const MusicDeck = React.memo(function MusicDeck({
             {/* Right: Personal Volume & Minimize Stage */}
             <div className="flex items-center gap-1.5 shrink-0">
               {/* Autoplay unblock button */}
-              {autoplayBlocked && (
+              {hasJoinedMusic && autoplayBlocked && (
                 <button
                   type="button"
                   onClick={handleUnblockAudio}
-                  className="px-2 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-[11px] font-bold flex items-center gap-1 animate-pulse"
+                  className="px-2 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-[11px] font-bold flex items-center gap-1 animate-pulse cursor-pointer"
                 >
                   <Volume1 size={13} />
                   <span>Tap to Listen</span>
+                </button>
+              )}
+
+              {/* Leave Music button (opt out without ending room music) */}
+              {hasJoinedMusic && onLeaveMusic && !isAuxHolder && (
+                <button
+                  type="button"
+                  onClick={onLeaveMusic}
+                  className="h-7.5 px-2.5 rounded-xl bg-white/5 hover:bg-rose-500/15 text-slate-400 hover:text-rose-300 text-[11px] font-medium transition-all cursor-pointer shrink-0 border border-white/5"
+                  title="Stop listening locally (keeps music playing for others)"
+                >
+                  Leave
                 </button>
               )}
 
@@ -617,9 +757,38 @@ export const MusicDeck = React.memo(function MusicDeck({
             </div>
           </div>
 
-          {/* Video Viewport: THE SINGLE PERMANENT HOST DIV */}
+          {/* Video Viewport: THE SINGLE PERMANENT HOST WRAPPER */}
           <div className="relative aspect-video w-full bg-black/95 flex items-center justify-center overflow-hidden">
-            <div id="yapclub_yt_player_host" className="w-full h-full" />
+            <div ref={playerHostWrapperRef} className="w-full h-full" />
+            {!hasJoinedMusic && isMusicActive && track && (
+              <div className="absolute inset-0 z-10 flex flex-col items-center justify-center p-5 text-center bg-gradient-to-b from-black/80 via-[#0B0C12]/92 to-black/90 backdrop-blur-sm">
+                <div className="relative w-20 h-20 sm:w-24 sm:h-24 rounded-2xl overflow-hidden border border-indigo-500/40 shadow-2xl mb-3 bg-indigo-950/40 flex items-center justify-center">
+                  {track.thumbnail ? (
+                    <img
+                      src={track.thumbnail}
+                      alt={track.title}
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <Headphones size={32} className="text-indigo-400" />
+                  )}
+                </div>
+                <h4 className="text-sm sm:text-base font-bold text-white max-w-md line-clamp-1">
+                  {track.title}
+                </h4>
+                <p className="text-xs text-slate-400 mt-1 max-w-sm">
+                  {musicState.auxHolderName ? `${musicState.auxHolderName} is playing music` : "Music is playing in this room"} — join whenever you want to listen.
+                </p>
+                <button
+                  type="button"
+                  onClick={onJoinMusic}
+                  className="mt-4 px-5 py-2.5 rounded-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs sm:text-sm font-bold flex items-center gap-2 transition-all active:scale-95 shadow-lg shadow-emerald-500/25 cursor-pointer"
+                >
+                  <Headphones size={16} />
+                  <span>Join Music</span>
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Error Notice */}
@@ -816,26 +985,40 @@ export const MusicDeck = React.memo(function MusicDeck({
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0">
-                {autoplayBlocked && (
+                {!hasJoinedMusic ? (
                   <button
                     type="button"
-                    onClick={handleUnblockAudio}
-                    className="h-8 px-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-[11px] font-bold flex items-center gap-1 animate-pulse cursor-pointer"
+                    onClick={onJoinMusic}
+                    className="h-8 px-3 rounded-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-[11px] font-bold flex items-center gap-1.5 transition-all active:scale-95 shadow-md shadow-emerald-500/25 cursor-pointer"
+                    title="Join Music to start listening"
                   >
-                    <Volume1 size={12} />
-                    <span>Listen</span>
+                    <Headphones size={12} />
+                    <span>Join</span>
                   </button>
-                )}
+                ) : (
+                  <>
+                    {autoplayBlocked && (
+                      <button
+                        type="button"
+                        onClick={handleUnblockAudio}
+                        className="h-8 px-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-[11px] font-bold flex items-center gap-1 animate-pulse cursor-pointer"
+                      >
+                        <Volume1 size={12} />
+                        <span>Listen</span>
+                      </button>
+                    )}
 
-                {canControlPlayback && (
-                  <button
-                    type="button"
-                    onClick={handleTogglePlay}
-                    className="w-9 h-9 rounded-full bg-indigo-600 hover:bg-indigo-500 text-white flex items-center justify-center transition-all active:scale-95 shadow-md shadow-indigo-600/30 shrink-0 cursor-pointer"
-                    title={musicState.isPlaying ? "Pause" : "Play"}
-                  >
-                    {musicState.isPlaying ? <Pause size={15} /> : <Play size={15} className="ml-0.5" />}
-                  </button>
+                    {canControlPlayback && (
+                      <button
+                        type="button"
+                        onClick={handleTogglePlay}
+                        className="w-9 h-9 rounded-full bg-indigo-600 hover:bg-indigo-500 text-white flex items-center justify-center transition-all active:scale-95 shadow-md shadow-indigo-600/30 shrink-0 cursor-pointer"
+                        title={musicState.isPlaying ? "Pause" : "Play"}
+                      >
+                        {musicState.isPlaying ? <Pause size={15} /> : <Play size={15} className="ml-0.5" />}
+                      </button>
+                    )}
+                  </>
                 )}
 
                 <button
@@ -993,16 +1176,31 @@ export const MusicDeck = React.memo(function MusicDeck({
 
             {/* Right Controls */}
             <div className="flex items-center gap-1.5 shrink-0">
-              {/* Autoplay unblock button */}
-              {autoplayBlocked && (
+              {/* Join Music (opt-in) when user hasn't joined playback yet */}
+              {!hasJoinedMusic ? (
                 <button
                   type="button"
-                  onClick={handleUnblockAudio}
-                  className="px-2 py-0.5 rounded-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-[10px] font-bold flex items-center gap-1 animate-pulse shadow-xs"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onJoinMusic?.();
+                  }}
+                  className="px-3 py-1 rounded-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-[11px] font-bold flex items-center gap-1.5 transition-all active:scale-95 cursor-pointer shrink-0 shadow-md shadow-emerald-500/25"
+                  title="Join Music to listen in sync with the room"
                 >
-                  <Volume1 size={11} />
-                  <span>Unmute</span>
+                  <Headphones size={12} className="shrink-0" />
+                  <span>Join Music</span>
                 </button>
+              ) : (
+                autoplayBlocked && (
+                  <button
+                    type="button"
+                    onClick={handleUnblockAudio}
+                    className="px-2 py-0.5 rounded-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-[10px] font-bold flex items-center gap-1 animate-pulse shadow-xs cursor-pointer"
+                  >
+                    <Volume1 size={11} />
+                    <span>Unmute</span>
+                  </button>
+                )
               )}
 
               {/* Save Playing Track to Personal Playlist */}
@@ -1053,8 +1251,8 @@ export const MusicDeck = React.memo(function MusicDeck({
                 </button>
               )}
 
-              {/* Play/Pause (only AUX holder or free DJ can play/pause) */}
-              {canControlPlayback && (
+              {/* Play/Pause (only when joined and AUX holder or free DJ) */}
+              {hasJoinedMusic && canControlPlayback && (
                 <button
                   type="button"
                   onClick={handleTogglePlay}
@@ -1062,6 +1260,21 @@ export const MusicDeck = React.memo(function MusicDeck({
                   title={musicState.isPlaying ? "Pause" : "Play"}
                 >
                   {musicState.isPlaying ? <Pause size={13} /> : <Play size={13} className="ml-0.5" />}
+                </button>
+              )}
+
+              {/* Leave Music (stop listening locally without ending music for the room) */}
+              {hasJoinedMusic && onLeaveMusic && !isAuxHolder && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onLeaveMusic();
+                  }}
+                  className="px-2 py-1 rounded-full bg-white/5 hover:bg-rose-500/15 border border-white/10 hover:border-rose-500/30 text-slate-400 hover:text-rose-300 text-[10px] font-semibold transition-all shrink-0 cursor-pointer"
+                  title="Stop listening locally (keeps music playing for others)"
+                >
+                  Leave
                 </button>
               )}
 

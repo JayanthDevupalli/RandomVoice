@@ -45,7 +45,7 @@ export type MusicDataPacket =
   | { type: 'music_queue_add'; payload: { track: QueuedTrack } }
   | { type: 'music_queue_batch_add'; payload: { tracks: QueuedTrack[] } }
   | { type: 'music_queue_remove'; payload: { queueId: string; senderIdentity: string } }
-  | { type: 'music_queue_play'; payload: { queueId: string; track: MusicTrack; senderIdentity: string } }
+  | { type: 'music_queue_play'; payload: { queueId: string; track: MusicTrack; senderIdentity: string; auxHolderIdentity?: string; auxHolderName?: string } }
   | { type: 'music_queue_clear'; payload: { senderIdentity: string } };
 
 export interface UserPlaylistTrack extends MusicTrack {

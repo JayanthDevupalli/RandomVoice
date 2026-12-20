@@ -735,6 +735,7 @@ export function JunctionRoom({
   const [isMusicModalOpen, setIsMusicModalOpen] = useState(false);
   const [musicModalInitialTab, setMusicModalInitialTab] = useState<"playlists" | "youtube" | "queue" | "pass_dj">("youtube");
   const [isMusicExpanded, setIsMusicExpanded] = useState(false);
+  const [hasJoinedMusic, setHasJoinedMusic] = useState(false);
   const [saveModalTrack, setSaveModalTrack] = useState<MusicTrack | null>(null);
 
   const {
@@ -751,6 +752,14 @@ export function JunctionRoom({
 
   const handleToggleMusicExpand = useCallback(() => {
     setIsMusicExpanded((prev) => !prev);
+  }, []);
+
+  const handleJoinMusic = useCallback(() => {
+    setHasJoinedMusic(true);
+  }, []);
+
+  const handleLeaveMusic = useCallback(() => {
+    setHasJoinedMusic(false);
   }, []);
 
   const handleRequestSaveTrack = useCallback((track: MusicTrack) => {
@@ -1733,6 +1742,7 @@ export function JunctionRoom({
     };
     musicStateRef.current = update;
     setMusicState(update);
+    setHasJoinedMusic(true);
     broadcastRoomUpdate({
       type: "music_aux_claim",
       payload: { identity: myIdentity, name: myDisplayName },
@@ -1809,6 +1819,7 @@ export function JunctionRoom({
     };
     musicStateRef.current = update;
     setMusicState(update);
+    setHasJoinedMusic(true);
     broadcastRoomUpdate({
       type: "music_track_change",
       payload: { track, auxHolderIdentity: activeHolderId, auxHolderName: activeHolderName },
@@ -1894,6 +1905,7 @@ export function JunctionRoom({
     };
     musicStateRef.current = update;
     setMusicState(update);
+    setHasJoinedMusic(false);
     broadcastRoomUpdate({
       type: "music_stop",
       payload: { senderIdentity: myIdentity },
@@ -1948,10 +1960,14 @@ export function JunctionRoom({
     };
 
     const updatedQueue = [...currentQueue, queuedTrack];
-    setMusicState((prev) => ({
-      ...prev,
-      queue: updatedQueue,
-    }));
+    setMusicState((prev) => {
+      const updated = {
+        ...prev,
+        queue: [...(prev.queue || []).filter((q) => q.queueId !== queuedTrack.queueId), queuedTrack],
+      };
+      musicStateRef.current = updated;
+      return updated;
+    });
     broadcastRoomUpdate({
       type: "music_queue_add",
       payload: { track: queuedTrack },
@@ -2028,6 +2044,7 @@ export function JunctionRoom({
 
     musicStateRef.current = nextState;
     setMusicState(nextState);
+    setHasJoinedMusic(true);
 
     broadcastRoomUpdate({
       type: "music_track_change",
@@ -2119,11 +2136,14 @@ export function JunctionRoom({
       return;
     }
 
-    const updatedQueue = currentQueue.filter((q) => q.queueId !== queueId);
-    setMusicState((prev) => ({
-      ...prev,
-      queue: updatedQueue,
-    }));
+    setMusicState((prev) => {
+      const updated = {
+        ...prev,
+        queue: (prev.queue || []).filter((q) => q.queueId !== queueId),
+      };
+      musicStateRef.current = updated;
+      return updated;
+    });
     broadcastRoomUpdate({
       type: "music_queue_remove",
       payload: { queueId, senderIdentity: myIdentity },
@@ -2164,12 +2184,15 @@ export function JunctionRoom({
 
     musicStateRef.current = updatedMusicState;
     setMusicState(updatedMusicState);
+    setHasJoinedMusic(true);
     broadcastRoomUpdate({
       type: "music_queue_play",
       payload: {
         queueId,
         track: targetTrack,
         senderIdentity: myIdentity,
+        auxHolderIdentity: activeHolderId || undefined,
+        auxHolderName: activeHolderName || undefined,
       },
     });
   }, [myIdentity, myDisplayName, isLocalIdentity, isAuxHolderInRoom, isCurrentModerator, isStaff, broadcastRoomUpdate]);
@@ -2211,6 +2234,8 @@ export function JunctionRoom({
           queueId: nextTrack.queueId,
           track: nextTrack,
           senderIdentity: myIdentity,
+          auxHolderIdentity: activeHolderId || undefined,
+          auxHolderName: activeHolderName || undefined,
         },
       });
     } else {
@@ -3244,32 +3269,17 @@ export function JunctionRoom({
         }
       } else if (type === "music_sync" && payload) {
         if (!payload.currentTrack) return;
-        const holderIdent = payload.auxHolderIdentity;
-        const holderName = payload.auxHolderName;
-        const cleanHolderId = (holderIdent || "").toLowerCase().trim();
-        const cleanHolderName = (holderName || "").toLowerCase().trim();
-        const isHolderPresent =
-          !holderIdent && !holderName
-            ? false
-            : isLocalIdentity(holderIdent || "") ||
-            isLocalIdentity(holderName || "") ||
-            participants.some((p) => {
-              const pIdent = (p.identity || "").toLowerCase().trim();
-              const pId = (p.id || "").toLowerCase().trim();
-              const pName = (p.name || p.displayName || "").toLowerCase().trim();
-              return (
-                (cleanHolderId && (pIdent === cleanHolderId || pId === cleanHolderId)) ||
-                (cleanHolderName && (pName === cleanHolderName || pIdent === cleanHolderName))
-              );
-            });
-
+        const holderIdent = payload.auxHolderIdentity || null;
+        const holderName = payload.auxHolderName || null;
+        // Do NOT falsely null out auxHolderIdentity on a fresh join before `participants` finishes hydrating.
+        // The self-healing reconciliation effect will free the AUX cord once participants are loaded if the DJ left.
         const syncedState: RoomMusicState = {
           ...payload,
           isActive: Boolean(payload.isActive && payload.currentTrack),
           queue: Array.isArray(payload.queue) ? payload.queue : (musicStateRef.current.queue || []),
-          auxHolderIdentity: isHolderPresent ? payload.auxHolderIdentity : null,
-          auxHolderName: isHolderPresent ? payload.auxHolderName : null,
-          auxStartedAt: isHolderPresent ? payload.auxStartedAt : null,
+          auxHolderIdentity: holderIdent,
+          auxHolderName: holderName,
+          auxStartedAt: holderIdent ? payload.auxStartedAt : null,
           lastSyncTime: payload.lastSyncTime || Date.now(),
         };
         musicStateRef.current = syncedState;
@@ -3278,13 +3288,16 @@ export function JunctionRoom({
         const currentHolder = musicStateRef.current.auxHolderIdentity;
         // Verify heartbeat is from AUX holder
         if (currentHolder && payload.senderIdentity && currentHolder.toLowerCase().trim() === payload.senderIdentity.toLowerCase().trim()) {
+          const hasIsPlaying = typeof payload.isPlaying === "boolean";
           musicStateRef.current = {
             ...musicStateRef.current,
+            isPlaying: hasIsPlaying ? payload.isPlaying : musicStateRef.current.isPlaying,
             seekTime: payload.seekTime,
             lastSyncTime: payload.timestamp || Date.now(),
           };
           setMusicState((prev) => ({
             ...prev,
+            isPlaying: hasIsPlaying ? payload.isPlaying : prev.isPlaying,
             seekTime: payload.seekTime,
             lastSyncTime: payload.timestamp || Date.now(),
           }));
@@ -3321,6 +3334,9 @@ export function JunctionRoom({
         };
         musicStateRef.current = nextState;
         setMusicState(nextState);
+        if (payload.targetIdentity && isLocalIdentity(payload.targetIdentity)) {
+          setHasJoinedMusic(true);
+        }
       } else if (type === "music_track_change" && payload) {
         const currentHolder = musicStateRef.current.auxHolderIdentity;
         const holderInRoom = isAuxHolderInRoom();
@@ -3423,6 +3439,8 @@ export function JunctionRoom({
         const nextState: RoomMusicState = {
           ...musicStateRef.current,
           isActive: true,
+          auxHolderIdentity: payload.auxHolderIdentity || musicStateRef.current.auxHolderIdentity,
+          auxHolderName: payload.auxHolderName || musicStateRef.current.auxHolderName,
           currentTrack: payload.track,
           isPlaying: true,
           seekTime: 0,
@@ -3458,6 +3476,7 @@ export function JunctionRoom({
           };
           musicStateRef.current = nextState;
           setMusicState(nextState);
+          setHasJoinedMusic(false);
           setIsMusicExpanded(false);
         }
       }
@@ -3529,6 +3548,12 @@ export function JunctionRoom({
       setIsConnectingOverlayOpen(false);
       // Ask peers for current room music state and recent chat context upon connecting
       broadcastRoomUpdate({ type: "music_sync_request" });
+      // Retry once after 1.5s in case the peer data channel / Supabase subscription wasn't ready yet
+      setTimeout(() => {
+        if (!musicStateRef.current.isActive) {
+          broadcastRoomUpdate({ type: "music_sync_request" });
+        }
+      }, 1500);
       if (!hasSyncedChatHistoryRef.current && !isWaitingRoomRef.current) {
         broadcastRoomUpdate({
           type: "chat_sync_request",
@@ -6653,6 +6678,9 @@ export function JunctionRoom({
               isDeafened={isDeafened}
               isRoomMinimized={isMinimized}
               isRegistered={isRegistered}
+              hasJoinedMusic={hasJoinedMusic}
+              onJoinMusic={handleJoinMusic}
+              onLeaveMusic={handleLeaveMusic}
               onToggleExpand={handleToggleMusicExpand}
               onOpenMusicModal={handleOpenMusicModal}
               onSaveTrack={handleRequestSaveTrack}
@@ -6725,7 +6753,8 @@ export function JunctionRoom({
                       const isListeningToMusic = Boolean(
                         musicState.isActive &&
                         musicState.isPlaying &&
-                        !(isLocal && isDeafened)
+                        !(isLocal && isDeafened) &&
+                        !(isLocal && !hasJoinedMusic)
                       );
 
                       return (
@@ -6762,9 +6791,9 @@ export function JunctionRoom({
 
                           {/* Top Card Header */}
                           <div className="w-full flex items-center justify-between gap-1 z-10 min-h-[22px]">
-                            <div className="flex items-center gap-1 shrink-0">
-                              <div className="px-2 py-0.5 rounded-full bg-black/50 border border-white/10 text-[9px] sm:text-[10px] font-mono font-medium text-slate-300 shadow-xs flex items-center gap-1.5 shrink-0">
-                                <span className="w-1.5 h-1.5 rounded-full bg-indigo-400" />
+                            <div className="flex items-center gap-1 min-w-0 shrink-0">
+                              <div className="px-1.5 sm:px-2 py-0.5 rounded-full bg-black/50 border border-white/10 text-[9px] sm:text-[10px] font-mono font-medium text-slate-300 shadow-xs flex items-center gap-1 sm:gap-1.5 shrink-0">
+                                <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 shrink-0" />
                                 <span>#{index + 1}</span>
                               </div>
 
@@ -6772,11 +6801,11 @@ export function JunctionRoom({
                               {isListeningToMusic && (
                                 isParticipantAuxHolder ? (
                                   <span
-                                    className="h-5 px-1.5 rounded-full bg-indigo-500/25 border border-indigo-400/40 text-indigo-300 text-[9px] font-bold flex items-center gap-1 shadow-xs shrink-0"
+                                    className="h-5 w-5 sm:w-auto sm:px-1.5 rounded-full bg-indigo-500/30 border border-indigo-400/50 text-indigo-300 text-[9px] font-bold flex items-center justify-center sm:gap-1 shadow-xs shrink-0"
                                     title={`AUX DJ — Playing: ${musicState.currentTrack?.title || "Music"}`}
                                   >
-                                    <Headphones size={10} className="text-indigo-400" />
-                                    <span className="text-[8px] font-black uppercase text-indigo-200">AUX</span>
+                                    <Headphones size={10} className="text-indigo-300 shrink-0" />
+                                    <span className="hidden sm:inline text-[8px] font-black uppercase text-indigo-200">AUX</span>
                                   </span>
                                 ) : (
                                   <span
@@ -6816,7 +6845,7 @@ export function JunctionRoom({
                               })()}
                             </div>
 
-                            <div className="flex items-center gap-1.5 shrink-0 justify-end">
+                            <div className="flex items-center gap-1 sm:gap-1.5 shrink-0 justify-end">
                               {isPrivateRoom && isParticipantHost(participant) && (
                                 <span className="w-5 h-5 sm:w-6 sm:h-6 rounded-full bg-amber-500/20 border border-amber-400/45 text-amber-300 flex items-center justify-center shadow-xs shrink-0" title="Room Host">
                                   <Shield size={11} className="fill-amber-400/40 text-amber-400" />
