@@ -12,6 +12,8 @@ import confetti from "canvas-confetti";
 import { getCardThemeStyle } from "@/lib/card-themes";
 import { supabase } from "@/lib/supabase";
 import { useScreenWakeLock } from "@/hooks/useScreenWakeLock";
+import { useBackgroundVoiceKeepAlive } from "@/hooks/useBackgroundVoiceKeepAlive";
+import { LiveKitBackgroundAudioGuard } from "./LiveKitBackgroundAudioGuard";
 import { useActiveJunction } from "@/components/providers/ActiveJunctionContext";
 import { LiveKitRoom, useTracks, useLocalParticipant, useRemoteParticipants, useRoomContext, useConnectionState, AudioTrack, StartAudio } from "@livekit/components-react";
 import { Track, RoomEvent, ConnectionState } from "livekit-client";
@@ -245,6 +247,9 @@ function RemoteAudioPipeline({
             muted={isDeafened || safeVolume === 0}
             ref={(element) => {
               if (element) {
+                element.setAttribute("playsinline", "true");
+                element.setAttribute("webkit-playsinline", "true");
+                element.autoplay = true;
                 element.volume = safeVolume;
                 element.muted = isDeafened || safeVolume === 0;
               }
@@ -267,9 +272,6 @@ function LiveKitDataSync({
   onRemoteParticipantsChange,
   onParticipantLeave,
   onParticipantJoin,
-  isMuted,
-  isMutedByMod,
-  isDeafened,
 }: {
   junctionId?: string;
   localParticipantData?: JunctionParticipant | null;
@@ -280,9 +282,6 @@ function LiveKitDataSync({
   onRemoteParticipantsChange?: (participants: JunctionParticipant[]) => void;
   onParticipantLeave?: (identity: string, extraId?: string) => void;
   onParticipantJoin?: (identity: string, extraId?: string) => void;
-  isMuted: boolean;
-  isMutedByMod: boolean;
-  isDeafened: boolean;
 }) {
   const room = useRoomContext();
   const { localParticipant } = useLocalParticipant();
@@ -441,19 +440,6 @@ function LiveKitDataSync({
     };
   }, [room, localParticipant, localParticipantData, publishRef, onParticipantSync]);
 
-  useEffect(() => {
-    if (localParticipant) {
-      localParticipant.setMicrophoneEnabled(
-        !(isMuted || isMutedByMod || isDeafened),
-        {
-          noiseSuppression: true,
-          echoCancellation: true,
-          autoGainControl: true,
-        }
-      ).catch(console.error);
-    }
-  }, [localParticipant, isMuted, isMutedByMod, isDeafened]);
-
   return null;
 }
 
@@ -564,6 +550,8 @@ export function JunctionRoom({
   // Audio state - initial join is ALWAYS MUTED by default
   const [isMuted, setIsMuted] = useState(true);
   const [isDeafened, setIsDeafened] = useState(false);
+  const [isAudioPlaybackBlocked, setIsAudioPlaybackBlocked] = useState(false);
+  const kickstartBackgroundAudioRef = useRef<(() => void) | null>(null);
   const [isMutedByMod, setIsMutedByMod] = useState(() => {
     if (typeof window !== "undefined") {
       return sessionStorage.getItem(`junction_mod_muted_${junctionId}`) === "true";
@@ -4193,7 +4181,7 @@ export function JunctionRoom({
     };
 
     const handleVisibility = () => {
-      if (document.visibilityState === "visible" && hasJoinedSuccessfullyRef.current) {
+      if (hasJoinedSuccessfullyRef.current) {
         const s = latestSessionRef.current;
         if (s.myIdentity && !isLeavingRef.current && !hasSentUnloadBeacon.current) {
           fetch(`/api/junctions/${junctionId}`, {
@@ -4210,7 +4198,9 @@ export function JunctionRoom({
             }),
           }).catch(() => {});
         }
-        pollJunctionRef.current(true);
+        if (document.visibilityState === "visible") {
+          pollJunctionRef.current(true);
+        }
       }
     };
 
@@ -5265,6 +5255,7 @@ export function JunctionRoom({
 
   const handleToggleMic = () => {
     if (isMutedByMod) return;
+    kickstartBackgroundAudioRef.current?.();
     const nextMuted = !isMuted;
     setIsMuted(nextMuted);
 
@@ -5523,6 +5514,29 @@ export function JunctionRoom({
     return sorted.slice(0, maxSeats);
   }, [effectiveParticipants, junction?.maxParticipants, isPrivateRoom, isDeparted]);
 
+  const handleAudioRecovery = useCallback(() => {
+    const room = liveKitRoomRef.current;
+    if (room && !isDeafened && !room.canPlaybackAudio) {
+      room.startAudio().catch(() => {});
+    }
+  }, [isDeafened]);
+
+  const { kickstartBackgroundAudio } = useBackgroundVoiceKeepAlive({
+    enabled: isRoomCallActive && !isWaitingRoom,
+    title: junction?.name || "YapClub Voice Room",
+    artist: isDeafened
+      ? "Speaker Off • YapClub"
+      : isMuted || isMutedByMod
+      ? "Mic Muted • YapClub"
+      : "Mic Live • YapClub",
+    isMuted: isMuted || isMutedByMod,
+    isDeafened,
+    onToggleMute: handleToggleMic,
+    onHangup: handleLeave,
+    onAudioRecovery: handleAudioRecovery,
+  });
+  kickstartBackgroundAudioRef.current = kickstartBackgroundAudio;
+
   // Kicked / Banned / Ended Modal (Rendered strictly AFTER all hooks to adhere to React Rules of Hooks)
   if (kickedNotice) {
     return (
@@ -5610,6 +5624,11 @@ export function JunctionRoom({
           options={{
             dynacast: true,
             adaptiveStream: false,
+            publishDefaults: {
+              stopMicTrackOnMute: false,
+              dtx: true,
+              red: true,
+            },
             audioCaptureDefaults: {
               noiseSuppression: true,
               echoCancellation: true,
@@ -5625,6 +5644,12 @@ export function JunctionRoom({
             onConnected={handleLiveKitConnected}
           />
           <RoomConnectionOverlay />
+          <LiveKitBackgroundAudioGuard
+            shouldMicBeEnabled={!(isMuted || isMutedByMod || isDeafened)}
+            isDeafened={isDeafened}
+            onReconnected={pollJunction}
+            onAudioPlaybackBlockedChange={setIsAudioPlaybackBlocked}
+          />
           <LiveKitDataSync
             junctionId={junctionId}
             localParticipantData={myParticipant}
@@ -5635,9 +5660,6 @@ export function JunctionRoom({
             onRemoteParticipantsChange={setLiveKitRemoteParticipants}
             onParticipantLeave={handleParticipantLeave}
             onParticipantJoin={handleParticipantJoin}
-            isMuted={isMuted}
-            isMutedByMod={isMutedByMod}
-            isDeafened={isDeafened}
           />
           <RemoteAudioPipeline
             participantVolumes={participantVolumes}
@@ -5645,6 +5667,25 @@ export function JunctionRoom({
             roomBlockedSet={roomBlockedSet}
           />
         </LiveKitRoom>
+      )}
+
+      {isAudioPlaybackBlocked && !isDeafened && !isMinimized && isRoomCallActive && !isWaitingRoom && (
+        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-[150] pointer-events-auto">
+          <button
+            type="button"
+            onClick={() => {
+              kickstartBackgroundAudio();
+              const room = liveKitRoomRef.current;
+              if (room) {
+                room.startAudio().then(() => setIsAudioPlaybackBlocked(false)).catch(() => {});
+              }
+            }}
+            className="flex items-center gap-2 px-4 py-2 rounded-full bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shadow-xl border border-indigo-400/40 animate-bounce cursor-pointer"
+          >
+            <Volume2 size={14} />
+            <span>Tap to enable room &amp; background audio</span>
+          </button>
+        </div>
       )}
 
       {/* Simple Clean Progress Bar Connecting Screen (Mobile & Desktop) */}

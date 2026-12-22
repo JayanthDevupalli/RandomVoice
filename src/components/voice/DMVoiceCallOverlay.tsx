@@ -29,15 +29,15 @@ import {
 } from "@livekit/components-react";
 import { Track, RoomEvent } from "livekit-client";
 import { useScreenWakeLock } from "@/hooks/useScreenWakeLock";
+import { useBackgroundVoiceKeepAlive } from "@/hooks/useBackgroundVoiceKeepAlive";
+import { LiveKitBackgroundAudioGuard } from "./LiveKitBackgroundAudioGuard";
 
 interface DMVoiceCallPipelineProps {
-  isMuted: boolean;
   isDeafened: boolean;
   onPeerStateChange: (state: { isPeerMuted: boolean; isPeerSpeaking: boolean; isSelfSpeaking: boolean }) => void;
 }
 
 function DMVoiceCallPipeline({
-  isMuted,
   isDeafened,
   onPeerStateChange,
 }: DMVoiceCallPipelineProps) {
@@ -50,37 +50,7 @@ function DMVoiceCallPipeline({
     { onlySubscribed: true }
   ).filter((trackRef) => !trackRef.participant.isLocal && trackRef.publication?.kind === Track.Kind.Audio);
 
-  // 1. LiveKit Microphone Mute / Unmute Sync & Hardware Release Cleanup
-  useEffect(() => {
-    if (localParticipant) {
-      const shouldEnable = !isMuted && !isDeafened;
-      localParticipant
-        .setMicrophoneEnabled(shouldEnable, {
-          noiseSuppression: true,
-          echoCancellation: true,
-          autoGainControl: true,
-        })
-        .catch((err) => {
-          console.warn("LiveKit DM setMicrophoneEnabled warning:", err);
-        });
-    }
-
-    return () => {
-      if (localParticipant) {
-        try {
-          localParticipant.setMicrophoneEnabled(false).catch(() => {});
-          localParticipant.audioTrackPublications?.forEach((pub: any) => {
-            try {
-              pub.track?.stop();
-              pub.audioTrack?.stop();
-            } catch {}
-          });
-        } catch {}
-      }
-    };
-  }, [localParticipant, isMuted, isDeafened]);
-
-  // 2. Speaker Off (Deafen) Volume & Mute Sync on all remote tracks
+  // 1. Speaker Off (Deafen) Volume & Mute Sync on all remote tracks
   useEffect(() => {
     if (!room) return;
 
@@ -199,6 +169,9 @@ function DMVoiceCallPipeline({
             muted={isDeafened}
             ref={(element) => {
               if (element) {
+                element.setAttribute("playsinline", "true");
+                element.setAttribute("webkit-playsinline", "true");
+                element.autoplay = true;
                 element.volume = safeVolume;
                 element.muted = isDeafened;
               }
@@ -229,6 +202,21 @@ export function DMVoiceCallOverlay() {
 
   // Prevent device screen from sleeping during active call
   useScreenWakeLock(callState === "connected");
+
+  // Keep WebRTC audio & microphone active even when the screen turns off
+  const { kickstartBackgroundAudio } = useBackgroundVoiceKeepAlive({
+    enabled: callState === "calling" || callState === "connected",
+    title: activeCall ? `Call with ${activeCall.peerUser.username}` : "YapClub Voice Call",
+    artist: isDeafened
+      ? "Speaker Off • YapClub"
+      : isMuted
+      ? "Mic Muted • YapClub"
+      : "Voice Call Active • YapClub",
+    isMuted,
+    isDeafened,
+    onToggleMute: toggleMute,
+    onHangup: endCall,
+  });
 
   const [liveKitToken, setLiveKitToken] = useState<string | null>(null);
   const [liveKitUrl, setLiveKitUrl] = useState<string | null>(null);
@@ -486,7 +474,10 @@ export function DMVoiceCallOverlay() {
 
             {/* Accept */}
             <button
-              onClick={acceptCall}
+              onClick={() => {
+                kickstartBackgroundAudio();
+                acceptCall();
+              }}
               className="flex-1 py-3.5 px-4 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-sm flex items-center justify-center gap-2 active:scale-95 transition-all shadow-lg shadow-emerald-600/30 group animate-bounce"
             >
               <div className="w-8 h-8 rounded-full bg-white/20 flex items-center justify-center text-white group-hover:scale-110 transition-transform">
@@ -555,6 +546,11 @@ export function DMVoiceCallOverlay() {
             audio={!isMuted && !isDeafened}
             video={false}
             options={{
+              publishDefaults: {
+                stopMicTrackOnMute: false,
+                dtx: true,
+                red: true,
+              },
               audioCaptureDefaults: {
                 noiseSuppression: true,
                 echoCancellation: true,
@@ -563,8 +559,12 @@ export function DMVoiceCallOverlay() {
             }}
             style={{ display: "none" }}
           >
+            <LiveKitBackgroundAudioGuard
+              shouldMicBeEnabled={!isMuted && !isDeafened}
+              isDeafened={isDeafened}
+              stopMicOnUnmount={true}
+            />
             <DMVoiceCallPipeline
-              isMuted={isMuted}
               isDeafened={isDeafened}
               onPeerStateChange={handlePeerStateChange}
             />
