@@ -2185,7 +2185,12 @@ export function JunctionRoom({
     });
   }, [myIdentity, myDisplayName, isLocalIdentity, isAuxHolderInRoom, isCurrentModerator, isStaff, broadcastRoomUpdate]);
 
+  const lastAutoAdvanceAtRef = useRef<number>(0);
+
   const handleAutoAdvanceQueue = useCallback(() => {
+    const now = Date.now();
+    if (now - lastAutoAdvanceAtRef.current < 1000) return;
+
     const currentHolder = musicStateRef.current.auxHolderIdentity;
     const isDJ = Boolean(currentHolder && isLocalIdentity(currentHolder));
     const holderInRoom = isAuxHolderInRoom();
@@ -2194,13 +2199,16 @@ export function JunctionRoom({
     // Allowed if current user is DJ, OR if AUX is free (any peer in room can auto-advance queue)
     if (!isDJ && !isDJFree) return;
 
+    lastAutoAdvanceAtRef.current = now;
+
     const currentQueue = musicStateRef.current.queue || [];
     if (currentQueue.length > 0) {
       const nextTrack = currentQueue[0];
       const remainingQueue = currentQueue.slice(1);
 
-      const activeHolderId = isDJ ? (currentHolder || myIdentity) : (nextTrack.addedByIdentity || myIdentity);
-      const activeHolderName = isDJ ? (musicStateRef.current.auxHolderName || myDisplayName) : (nextTrack.addedByName || myDisplayName);
+      // When AUX was free, assign DJ to the active listener whose player is actually advancing the queue
+      const activeHolderId = isDJ ? (currentHolder || myIdentity) : myIdentity;
+      const activeHolderName = isDJ ? (musicStateRef.current.auxHolderName || myDisplayName) : myDisplayName;
 
       const update: RoomMusicState = {
         ...musicStateRef.current,
@@ -2210,7 +2218,7 @@ export function JunctionRoom({
         currentTrack: nextTrack,
         isPlaying: true,
         seekTime: 0,
-        lastSyncTime: Date.now(),
+        lastSyncTime: now,
         queue: remainingQueue,
       };
 
@@ -2231,13 +2239,13 @@ export function JunctionRoom({
         ...musicStateRef.current,
         isPlaying: false,
         seekTime: 0,
-        lastSyncTime: Date.now(),
+        lastSyncTime: now,
       };
       musicStateRef.current = update;
       setMusicState(update);
       broadcastRoomUpdate({
         type: "music_playback_toggle",
-        payload: { isPlaying: false, seekTime: 0, timestamp: Date.now(), senderIdentity: myIdentity },
+        payload: { isPlaying: false, seekTime: 0, timestamp: now, senderIdentity: myIdentity },
       });
     }
   }, [myIdentity, myDisplayName, isLocalIdentity, isAuxHolderInRoom, broadcastRoomUpdate]);

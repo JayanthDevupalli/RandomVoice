@@ -96,13 +96,20 @@ export const MusicDeck = React.memo(function MusicDeck({
   const playerRef = useRef<any>(null);
   const playerHostWrapperRef = useRef<HTMLDivElement | null>(null);
   const activeVideoIdRef = useRef<string>("");
+  const activeTrackObjRef = useRef<MusicTrack | null>(null);
   const musicStateRef = useRef(musicState);
   musicStateRef.current = musicState;
+  const hasJoinedMusicRef = useRef(hasJoinedMusic);
+  hasJoinedMusicRef.current = hasJoinedMusic;
   const localVolumeRef = useRef(localVolume);
   localVolumeRef.current = localVolume;
   const initRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autoplayCheckTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoplayRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastSeekTimeRef = useRef<number>(0);
+  const trackTransitionUntilRef = useRef<number>(0);
+  const justLoadedTrackRef = useRef<boolean>(false);
+  const lastEndedKeyRef = useRef<string>("");
   const onTogglePlaybackRef = useRef(onTogglePlayback);
   onTogglePlaybackRef.current = onTogglePlayback;
   const onHeartbeatSyncRef = useRef(onHeartbeatSync);
@@ -110,6 +117,8 @@ export const MusicDeck = React.memo(function MusicDeck({
   const onAutoAdvanceQueueRef = useRef(onAutoAdvanceQueue);
   onAutoAdvanceQueueRef.current = onAutoAdvanceQueue;
   const [isPlayerReady, setIsPlayerReady] = useState(false);
+  const isPlayerReadyRef = useRef(false);
+  isPlayerReadyRef.current = isPlayerReady;
   const [currentTime, setCurrentTime] = useState<number>(0);
   const [duration, setDuration] = useState<number>(0);
   const progressIntervalRef = useRef<NodeJS.Timeout | null>(null);
@@ -206,20 +215,55 @@ export const MusicDeck = React.memo(function MusicDeck({
       clearTimeout(autoplayCheckTimerRef.current);
       autoplayCheckTimerRef.current = null;
     }
+    if (autoplayRetryTimerRef.current) {
+      clearTimeout(autoplayRetryTimerRef.current);
+      autoplayRetryTimerRef.current = null;
+    }
   }, []);
+
+  const triggerAutoAdvance = useCallback(() => {
+    const latestState = musicStateRef.current;
+    const currentId = latestState.currentTrack?.id || "";
+    const instanceKey = `${currentId}_${latestState.lastSyncTime || 0}`;
+    if (!currentId || lastEndedKeyRef.current === instanceKey) return;
+    if (!(isAuxHolderRef.current || isAuxFreeRef.current)) return;
+
+    lastEndedKeyRef.current = instanceKey;
+    clearAutoplayCheck();
+
+    if (onAutoAdvanceQueueRef.current) {
+      onAutoAdvanceQueueRef.current();
+    } else {
+      onTogglePlaybackRef.current(false, 0);
+    }
+  }, [clearAutoplayCheck]);
 
   const scheduleAutoplayCheck = useCallback((target: any) => {
     clearAutoplayCheck();
     autoplayCheckTimerRef.current = setTimeout(() => {
       try {
-        if (!musicStateRef.current.isPlaying) return;
+        if (!musicStateRef.current.isPlaying || !hasJoinedMusicRef.current) return;
         const pState = target?.getPlayerState?.();
         // YT.PlayerState: -1=UNSTARTED, 0=ENDED, 1=PLAYING, 2=PAUSED, 3=BUFFERING, 5=CUED
-        if (pState === -1 || pState === 5 || pState === 2) {
+        if (pState === 5 || pState === 2) {
+          // Gently retry playVideo once (YouTube often enters CUED=5 on loadVideoById transitions)
+          try {
+            target?.playVideo?.();
+          } catch {}
+          autoplayRetryTimerRef.current = setTimeout(() => {
+            try {
+              if (!musicStateRef.current.isPlaying || !hasJoinedMusicRef.current) return;
+              const nextState = target?.getPlayerState?.();
+              if (nextState === -1 || nextState === 5 || nextState === 2) {
+                setAutoplayBlocked(true);
+              }
+            } catch {}
+          }, 1200);
+        } else if (pState === -1) {
           setAutoplayBlocked(true);
         }
       } catch {}
-    }, 1500);
+    }, 2200);
   }, [clearAutoplayCheck]);
 
   // Destroy YouTube player cleanly on component unmount
@@ -239,7 +283,7 @@ export const MusicDeck = React.memo(function MusicDeck({
     };
   }, [clearAutoplayCheck]);
 
-  // Initialize or update YouTube Player ONLY when videoId or hasJoinedMusic changes
+  // Initialize or update YouTube Player ONLY when track or hasJoinedMusic changes
   // (Never recreate/destroy on heartbeats, volume, mute, or play/pause updates!)
   useEffect(() => {
     if (initRetryTimerRef.current) {
@@ -265,21 +309,38 @@ export const MusicDeck = React.memo(function MusicDeck({
           } catch {}
           playerRef.current = null;
           setIsPlayerReady(false);
+          isPlayerReadyRef.current = false;
           activeVideoIdRef.current = "";
+          activeTrackObjRef.current = null;
         }
       }
       if (!videoId) {
         activeVideoIdRef.current = "";
+        activeTrackObjRef.current = null;
+        lastEndedKeyRef.current = "";
       }
       return;
     }
 
     let destroyed = false;
 
-    // If player already exists and videoId changes, smoothly load the new video without rebuilding iframe
+    // If player already exists and is ready, smoothly load new video (or restart same videoId if re-queued)
     if (playerRef.current && typeof playerRef.current.loadVideoById === "function" && activeVideoIdRef.current) {
-      if (activeVideoIdRef.current !== videoId) {
+      if (!isPlayerReadyRef.current) {
+        // Player is still booting; onReady will inspect musicStateRef and load the latest track
+        return;
+      }
+
+      const isDifferentVideo = activeVideoIdRef.current !== videoId;
+      const isNewTrackInstance = activeTrackObjRef.current !== musicState.currentTrack;
+
+      if (isDifferentVideo || isNewTrackInstance) {
         activeVideoIdRef.current = videoId;
+        activeTrackObjRef.current = musicState.currentTrack;
+        lastEndedKeyRef.current = "";
+        trackTransitionUntilRef.current = Date.now() + 2500;
+        justLoadedTrackRef.current = true;
+
         const latestState = musicStateRef.current;
         const isLive = Boolean(latestState.currentTrack?.isLive);
         const now = Date.now();
@@ -334,7 +395,12 @@ export const MusicDeck = React.memo(function MusicDeck({
         wrapper.appendChild(hostEl);
 
         activeVideoIdRef.current = videoId;
+        activeTrackObjRef.current = musicStateRef.current.currentTrack;
+        lastEndedKeyRef.current = "";
+        trackTransitionUntilRef.current = Date.now() + 2500;
+        justLoadedTrackRef.current = true;
         setIsPlayerReady(false);
+        isPlayerReadyRef.current = false;
 
         playerRef.current = new window.YT.Player(hostEl, {
           videoId,
@@ -350,6 +416,7 @@ export const MusicDeck = React.memo(function MusicDeck({
           events: {
             onReady: (event: any) => {
               if (destroyed) return;
+              isPlayerReadyRef.current = true;
               setIsPlayerReady(true);
               const target = event.target;
               const latestState = musicStateRef.current;
@@ -362,7 +429,33 @@ export const MusicDeck = React.memo(function MusicDeck({
                 else target.unMute();
               } catch {}
 
+              const latestVideoId = latestState.currentTrack?.id || "";
               const isLive = Boolean(latestState.currentTrack?.isLive);
+
+              if (latestVideoId && latestVideoId !== activeVideoIdRef.current) {
+                activeVideoIdRef.current = latestVideoId;
+                activeTrackObjRef.current = latestState.currentTrack;
+                trackTransitionUntilRef.current = Date.now() + 2500;
+                try {
+                  if (isLive) {
+                    target.loadVideoById({ videoId: latestVideoId });
+                  } else {
+                    const now = Date.now();
+                    const elapsed = latestState.isPlaying
+                      ? (now - (latestState.lastSyncTime || now)) / 1000
+                      : 0;
+                    const expectedTime = Math.max(0, (latestState.seekTime || 0) + elapsed);
+                    target.loadVideoById({ videoId: latestVideoId, startSeconds: expectedTime });
+                    lastSeekTimeRef.current = now;
+                  }
+                  if (latestState.isPlaying) {
+                    scheduleAutoplayCheck(target);
+                  } else {
+                    target.pauseVideo?.();
+                  }
+                } catch {}
+                return;
+              }
 
               if (isLive) {
                 try {
@@ -376,12 +469,15 @@ export const MusicDeck = React.memo(function MusicDeck({
                   : 0;
                 const expectedTime = Math.max(0, (latestState.seekTime || 0) + elapsed);
                 try {
-                  target.seekTo(expectedTime, true);
-                  lastSeekTimeRef.current = now;
+                  if (expectedTime > 0.5) {
+                    target.seekTo(expectedTime, true);
+                    lastSeekTimeRef.current = now;
+                  }
                 } catch {}
               }
 
               if (latestState.isPlaying) {
+                trackTransitionUntilRef.current = Date.now() + 2000;
                 try {
                   target.playVideo();
                   scheduleAutoplayCheck(target);
@@ -400,28 +496,56 @@ export const MusicDeck = React.memo(function MusicDeck({
             },
             onStateChange: (event: any) => {
               if (destroyed) return;
-              // YT.PlayerState: 0=ENDED, 1=PLAYING, 2=PAUSED
+              // YT.PlayerState: -1=UNSTARTED, 0=ENDED, 1=PLAYING, 2=PAUSED, 3=BUFFERING, 5=CUED
               const state = event.data;
               const target = event.target;
               const currentPos = target?.getCurrentTime?.() || 0;
+              const dur = target?.getDuration?.() || 0;
               const latestState = musicStateRef.current;
 
               if (state === 0) {
-                clearAutoplayCheck();
-                // Only DJ (or any peer when AUX is free) auto-advances queue
-                if ((isAuxHolderRef.current || isAuxFreeRef.current) && onAutoAdvanceQueueRef.current) {
-                  onAutoAdvanceQueueRef.current();
-                } else if (isAuxHolderRef.current || isAuxFreeRef.current) {
-                  onTogglePlaybackRef.current(false, 0);
+                triggerAutoAdvance();
+              } else if (state === 5) {
+                // YouTube often lands in CUED (5) after loadVideoById on mobile/background tabs
+                if (latestState.isPlaying && hasJoinedMusicRef.current) {
+                  try {
+                    target?.playVideo?.();
+                    scheduleAutoplayCheck(target);
+                  } catch {}
                 }
               } else if (state === 1) {
                 clearAutoplayCheck();
                 setAutoplayBlocked(false);
-                if (isAuxHolderRef.current && !latestState.isPlaying) {
+                if (dur > 0) {
+                  setDuration(dur);
+                }
+                if (
+                  isAuxHolderRef.current &&
+                  !latestState.isPlaying &&
+                  Date.now() >= trackTransitionUntilRef.current
+                ) {
                   onTogglePlaybackRef.current(true, currentPos);
                 }
               } else if (state === 2) {
-                if (isAuxHolderRef.current && latestState.isPlaying) {
+                // If YouTube paused right at the end of a non-live track instead of emitting ENDED(0), advance!
+                if (!latestState.currentTrack?.isLive && dur > 5 && currentPos >= dur - 0.8) {
+                  triggerAutoAdvance();
+                  return;
+                }
+
+                // Ignore transient PAUSED events emitted during track loads or while tab is backgrounded
+                const inTransition = Date.now() < trackTransitionUntilRef.current;
+                const isTabHidden = typeof document !== "undefined" && document.hidden;
+                if (inTransition || isTabHidden) {
+                  if (latestState.isPlaying && hasJoinedMusicRef.current) {
+                    try {
+                      target?.playVideo?.();
+                    } catch {}
+                  }
+                  return;
+                }
+
+                if (isAuxHolderRef.current && latestState.isPlaying && currentPos > 0.5) {
                   onTogglePlaybackRef.current(false, currentPos);
                 }
               }
@@ -431,16 +555,16 @@ export const MusicDeck = React.memo(function MusicDeck({
               const code = event.data;
               console.warn("YouTube player error code:", code);
               if (code === 100 || code === 101 || code === 150) {
+                const canAdvance = isAuxHolderRef.current || isAuxFreeRef.current;
                 setPlaybackNotice(
-                  isAuxHolderRef.current
+                  canAdvance
                     ? "This track is restricted by YouTube publisher for embeds. Skipping..."
                     : "This track couldn't be played on your device (embed restricted)."
                 );
                 setTimeout(() => setPlaybackNotice(null), 4000);
-                // Only the DJ should auto-skip for the whole room
-                if (isAuxHolderRef.current && onAutoAdvanceQueueRef.current) {
+                if (canAdvance) {
                   setTimeout(() => {
-                    onAutoAdvanceQueueRef.current?.();
+                    triggerAutoAdvance();
                   }, 1200);
                 }
               }
@@ -462,16 +586,32 @@ export const MusicDeck = React.memo(function MusicDeck({
       }
       clearAutoplayCheck();
     };
-  }, [videoId, hasJoinedMusic, clearAutoplayCheck, scheduleAutoplayCheck]);
+  }, [videoId, musicState.currentTrack, hasJoinedMusic, clearAutoplayCheck, scheduleAutoplayCheck, triggerAutoAdvance]);
 
   // Synchronize playback state changes from room
   useEffect(() => {
     if (!playerRef.current || !isPlayerReady || !hasJoinedMusic) return;
 
+    // Avoid firing redundant playVideo() on the exact render where loadVideoById() was just called
+    if (justLoadedTrackRef.current) {
+      justLoadedTrackRef.current = false;
+      if (!musicState.isPlaying) {
+        try {
+          clearAutoplayCheck();
+          setAutoplayBlocked(false);
+          playerRef.current.pauseVideo();
+        } catch {}
+      }
+      return;
+    }
+
     try {
       if (musicState.isPlaying) {
-        playerRef.current.playVideo();
-        scheduleAutoplayCheck(playerRef.current);
+        const pState = playerRef.current.getPlayerState?.();
+        if (pState !== 1 && pState !== 3) {
+          playerRef.current.playVideo();
+          scheduleAutoplayCheck(playerRef.current);
+        }
       } else {
         clearAutoplayCheck();
         setAutoplayBlocked(false);
@@ -514,15 +654,13 @@ export const MusicDeck = React.memo(function MusicDeck({
     return () => clearInterval(heartbeatTimer);
   }, [isAuxHolder, musicState.isPlaying, isPlayerReady, hasJoinedMusic]);
 
-  // Track progress ticker & continuous listener drift correction (every 1000ms)
+  // Track progress ticker, background end-of-track fallback, & continuous listener drift correction (every 1000ms)
   useEffect(() => {
     if (progressIntervalRef.current) clearInterval(progressIntervalRef.current);
 
     if (musicState.isPlaying && isPlayerReady && hasJoinedMusic) {
       progressIntervalRef.current = setInterval(() => {
         if (!playerRef.current) return;
-        // Skip UI progress updates while tab is hidden in background
-        if (typeof document !== "undefined" && document.hidden && isAuxHolder) return;
         try {
           const current = playerRef.current.getCurrentTime?.() || 0;
           const dur = playerRef.current.getDuration?.() || 0;
@@ -532,10 +670,22 @@ export const MusicDeck = React.memo(function MusicDeck({
             if (dur > 0) setDuration(dur);
           }
 
+          const isLive = Boolean(musicState.currentTrack?.isLive);
+
+          // Fallback end-of-track & transition recovery (works even if tab is hidden or screen is off)
+          if ((isAuxHolder || isAuxFree) && !isLive) {
+            if (pState === 0 || (dur > 5 && current >= dur - 0.35 && pState !== 1 && pState !== 3)) {
+              triggerAutoAdvance();
+              return;
+            }
+            if (pState === 5 || (pState === 2 && Date.now() < trackTransitionUntilRef.current)) {
+              playerRef.current.playVideo?.();
+            }
+          }
+
           // Listeners: Only drift-correct when actively PLAYING (state === 1) with cooldown
           if (!isAuxHolder && pState === 1) {
             const now = Date.now();
-            const isLive = Boolean(musicState.currentTrack?.isLive);
             if (isLive) {
               if (dur > 0 && dur - current > 6 && now - lastSeekTimeRef.current > 4500) {
                 playerRef.current.seekTo(dur, true);
@@ -557,7 +707,7 @@ export const MusicDeck = React.memo(function MusicDeck({
     return () => {
       if (progressIntervalRef.current) clearInterval(progressIntervalRef.current);
     };
-  }, [musicState.isPlaying, musicState.lastSyncTime, musicState.seekTime, musicState.currentTrack?.isLive, isPlayerReady, isAuxHolder, hasJoinedMusic]);
+  }, [musicState.isPlaying, musicState.lastSyncTime, musicState.seekTime, musicState.currentTrack?.isLive, isPlayerReady, isAuxHolder, isAuxFree, hasJoinedMusic, triggerAutoAdvance]);
 
   const formatSeconds = (sec: number) => {
     if (!sec || isNaN(sec) || sec <= 0) return "0:00";
