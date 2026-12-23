@@ -27,6 +27,7 @@ import {
   sendLeaveBeacon,
   markLeaveBeaconSent,
   hasLeaveBeaconBeenSent,
+  clearLeaveBeaconMark,
 } from "@/lib/junction-tab-coordinator";
 import {
   Mic,
@@ -286,11 +287,14 @@ function LiveKitDataSync({
   const room = useRoomContext();
   const { localParticipant } = useLocalParticipant();
   const remoteParticipants = useRemoteParticipants();
+  const connectionState = useConnectionState();
+  const pendingDisconnectTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const localParticipantDataRef = useRef(localParticipantData);
+  localParticipantDataRef.current = localParticipantData;
+  const hasAnnouncedJoinForStateRef = useRef<string | null>(null);
 
-  // Instant real-time sync of all WebRTC peers: anyone connected to voice will immediately have their card visible
-  useEffect(() => {
-    if (!onRemoteParticipantsChange) return;
-    const list: JunctionParticipant[] = remoteParticipants.map((rp) => {
+  const mapRemoteParticipantsList = useCallback((rps: any[]): JunctionParticipant[] => {
+    return rps.map((rp) => {
       let meta: any = {};
       if (rp.metadata) {
         try {
@@ -317,11 +321,22 @@ function LiveKitDataSync({
         joinedAt: typeof meta.joinedAt === "number" && meta.joinedAt > 0 ? meta.joinedAt : 0,
       };
     });
-    onRemoteParticipantsChange(list);
-  }, [remoteParticipants, onRemoteParticipantsChange]);
+  }, []);
+
+  // Instant real-time sync of all WebRTC peers: anyone connected to voice will immediately have their card visible
+  useEffect(() => {
+    if (!onRemoteParticipantsChange) return;
+    onRemoteParticipantsChange(mapRemoteParticipantsList(remoteParticipants));
+  }, [remoteParticipants, onRemoteParticipantsChange, mapRemoteParticipantsList]);
 
   useEffect(() => {
     if (!room) return;
+    const syncRoomRemoteParticipants = () => {
+      if (onRemoteParticipantsChange && room.remoteParticipants) {
+        onRemoteParticipantsChange(mapRemoteParticipantsList(Array.from(room.remoteParticipants.values())));
+      }
+    };
+
     const handleData = (
       payload: Uint8Array,
       participant?: any,
@@ -342,62 +357,133 @@ function LiveKitDataSync({
     room.on(RoomEvent.ActiveSpeakersChanged, handleActiveSpeakers);
 
     const handleParticipantChange = () => {
+      syncRoomRemoteParticipants();
       onParticipantSync?.();
     };
 
     const handleParticipantConnected = (remotePeer: any) => {
-      if (remotePeer?.identity || remotePeer?.sid) {
-        onParticipantJoin?.(remotePeer.identity, remotePeer.sid);
+      const cleanIdent = (remotePeer?.identity || "").toLowerCase().trim();
+      if (cleanIdent) {
+        const pendingTimer = pendingDisconnectTimersRef.current.get(cleanIdent);
+        if (pendingTimer) {
+          clearTimeout(pendingTimer);
+          pendingDisconnectTimersRef.current.delete(cleanIdent);
+        }
       }
+      if (remotePeer?.identity || remotePeer?.sid) {
+        let meta: any = {};
+        if (remotePeer?.metadata) {
+          try {
+            meta = JSON.parse(remotePeer.metadata);
+          } catch { }
+        }
+        onParticipantJoin?.(remotePeer.identity, meta.id || remotePeer.sid);
+      }
+      syncRoomRemoteParticipants();
       onParticipantSync?.();
     };
 
     const handleParticipantDisconnected = (remotePeer: any) => {
       const pIdentity = remotePeer?.identity;
       const pSid = remotePeer?.sid;
+      const cleanIdent = (pIdentity || "").toLowerCase().trim();
+
+      // If LiveKit already holds another active connection with the same identity (e.g. DUPLICATE_IDENTITY
+      // during refresh or tab switch), do NOT mark them departed or fire peer eviction!
+      const hasReplacement =
+        Boolean(cleanIdent) &&
+        Array.from(room.remoteParticipants.values()).some(
+          (rp) => (rp.identity || "").toLowerCase().trim() === cleanIdent && rp.sid !== pSid
+        );
+      if (hasReplacement) {
+        syncRoomRemoteParticipants();
+        onParticipantSync?.();
+        return;
+      }
+
+      let metaId: string | undefined;
+      if (remotePeer?.metadata) {
+        try {
+          metaId = JSON.parse(remotePeer.metadata)?.id;
+        } catch { }
+      }
+
       if (pIdentity || pSid) {
-        onParticipantLeave?.(pIdentity, pSid);
-        // Peer-assisted eviction: when a remote peer abruptly drops or closes their tab, notify the server immediately
-        fetch(`/api/junctions/${junctionId}`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            action: "leave",
-            identity: pIdentity,
-            participantId: pSid,
-            source: "peer_eviction",
-          }),
-        })
-          .catch(() => { })
-          .finally(() => {
+        onParticipantLeave?.(pIdentity, metaId || pSid);
+        const timerKey = cleanIdent || (pSid || "").toLowerCase();
+        const existingTimer = pendingDisconnectTimersRef.current.get(timerKey);
+        if (existingTimer) clearTimeout(existingTimer);
+
+        // Wait 1.5s before sending peer_eviction / room_participant_left so brief WebRTC reconnects
+        // or fast reloads don't falsely evict an active participant from the DB or room UI.
+        const evictionTimer = setTimeout(() => {
+          pendingDisconnectTimersRef.current.delete(timerKey);
+          if (!room || room.state === ConnectionState.Disconnected) return;
+          const stillAbsent =
+            !cleanIdent ||
+            !Array.from(room.remoteParticipants.values()).some(
+              (rp) => (rp.identity || "").toLowerCase().trim() === cleanIdent
+            );
+          if (!stillAbsent) {
+            onParticipantJoin?.(pIdentity, metaId || pSid);
+            syncRoomRemoteParticipants();
             onParticipantSync?.();
-          });
+            return;
+          }
+
+          fetch(`/api/junctions/${junctionId}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              action: "leave",
+              identity: pIdentity,
+              participantId: metaId || pSid,
+              source: "peer_eviction",
+            }),
+          })
+            .catch(() => { })
+            .finally(() => {
+              onParticipantSync?.();
+            });
+
+          if (room.state === ConnectionState.Connected) {
+            publishRef.current?.({
+              type: "room_participant_left",
+              payload: { identity: pIdentity, id: metaId || pSid },
+            });
+          }
+        }, 1500);
+        pendingDisconnectTimersRef.current.set(timerKey, evictionTimer);
       } else {
         onParticipantSync?.();
       }
-      if (room && room.state === ConnectionState.Connected) {
-        publishRef.current?.({ type: "room_participant_left", payload: { identity: pIdentity, id: pSid } });
-      }
+      syncRoomRemoteParticipants();
     };
 
     const handleMetadataChange = () => {
+      syncRoomRemoteParticipants();
       onParticipantSync?.();
     };
 
     room.on(RoomEvent.Connected, handleParticipantChange);
+    room.on(RoomEvent.Reconnected, handleParticipantChange);
     room.on(RoomEvent.ParticipantConnected, handleParticipantConnected);
     room.on(RoomEvent.ParticipantDisconnected, handleParticipantDisconnected);
     room.on(RoomEvent.ParticipantMetadataChanged, handleMetadataChange);
 
+    const pendingDisconnectTimers = pendingDisconnectTimersRef.current;
     return () => {
+      pendingDisconnectTimers.forEach((t) => clearTimeout(t));
+      pendingDisconnectTimers.clear();
       room.off(RoomEvent.DataReceived, handleData);
       room.off(RoomEvent.ActiveSpeakersChanged, handleActiveSpeakers);
       room.off(RoomEvent.Connected, handleParticipantChange);
+      room.off(RoomEvent.Reconnected, handleParticipantChange);
       room.off(RoomEvent.ParticipantConnected, handleParticipantConnected);
       room.off(RoomEvent.ParticipantDisconnected, handleParticipantDisconnected);
       room.off(RoomEvent.ParticipantMetadataChanged, handleMetadataChange);
     };
-  }, [room, junctionId, onMessage, onSpeakingChange, onParticipantSync, onParticipantLeave, onParticipantJoin, publishRef]);
+  }, [room, junctionId, onMessage, onSpeakingChange, onParticipantSync, onParticipantLeave, onParticipantJoin, onRemoteParticipantsChange, mapRemoteParticipantsList, publishRef]);
 
   useEffect(() => {
     if (localParticipant) {
@@ -418,27 +504,40 @@ function LiveKitDataSync({
           console.warn("LiveKit publish notice:", err);
         }
       };
-
-      // Broadcast join update immediately over WebRTC ONLY if room connection is open & connected
-      if (room && room.state === ConnectionState.Connected) {
-        const payloadData = localParticipantData ? {
-          type: "room_participant_joined",
-          payload: { participant: localParticipantData }
-        } : { type: "room_participants_updated" };
-
-        localParticipant
-          .publishData(new TextEncoder().encode(JSON.stringify(payloadData)), {
-            reliable: true,
-          })
-          .catch(() => { });
-      }
-
-      onParticipantSync?.();
     }
     return () => {
       publishRef.current = null;
     };
-  }, [room, localParticipant, localParticipantData, publishRef, onParticipantSync]);
+  }, [room, localParticipant, publishRef]);
+
+  useEffect(() => {
+    if (!room || !localParticipant || connectionState !== ConnectionState.Connected) {
+      if (connectionState !== ConnectionState.Connected) {
+        hasAnnouncedJoinForStateRef.current = null;
+      }
+      return;
+    }
+
+    const announceKey = `${room.name || ""}:${localParticipant.sid || localParticipant.identity}`;
+    if (hasAnnouncedJoinForStateRef.current !== announceKey) {
+      hasAnnouncedJoinForStateRef.current = announceKey;
+      const pData = localParticipantDataRef.current;
+      const payloadData = pData
+        ? {
+            type: "room_participant_joined",
+            payload: { participant: pData },
+          }
+        : { type: "room_participants_updated" };
+
+      localParticipant
+        .publishData(new TextEncoder().encode(JSON.stringify(payloadData)), {
+          reliable: true,
+        })
+        .catch(() => {});
+
+      onParticipantSync?.();
+    }
+  }, [room, connectionState, localParticipant, onParticipantSync]);
 
   return null;
 }
@@ -607,7 +706,8 @@ export function JunctionRoom({
   const joinNonceRef = useRef<string>("");
   const isLeavingRef = useRef<boolean>(false);
   isLeavingRef.current = isLeaving;
-  const departedIdentitiesRef = useRef<Set<string>>(new Set());
+  const departedMapRef = useRef<Map<string, { at: number; reason: "leave" | "kick" }>>(new Map());
+  const [departedRevision, setDepartedRevision] = useState(0);
   const joinedAtMapRef = useRef<Map<string, number>>(new Map());
 
   const latestSessionRef = useRef({
@@ -635,34 +735,76 @@ export function JunctionRoom({
   }, []);
 
   const markParticipantDeparted = useCallback((...identifiers: (string | undefined | null)[]) => {
+    const now = Date.now();
+    let changed = false;
     identifiers.forEach((id) => {
       if (id) {
         const clean = id.toLowerCase().trim();
-        if (clean) departedIdentitiesRef.current.add(clean);
+        if (clean) {
+          const existing = departedMapRef.current.get(clean);
+          // Preserve kick reason if recently kicked
+          const reason = existing && existing.reason === "kick" && now - existing.at < 12000 ? "kick" : "leave";
+          departedMapRef.current.set(clean, { at: now, reason });
+          changed = true;
+        }
       }
     });
+    if (changed) setDepartedRevision((v) => v + 1);
+  }, []);
+
+  const markParticipantKicked = useCallback((...identifiers: (string | undefined | null)[]) => {
+    const now = Date.now();
+    let changed = false;
+    identifiers.forEach((id) => {
+      if (id) {
+        const clean = id.toLowerCase().trim();
+        if (clean) {
+          departedMapRef.current.set(clean, { at: now, reason: "kick" });
+          changed = true;
+        }
+      }
+    });
+    if (changed) setDepartedRevision((v) => v + 1);
   }, []);
 
   const unmarkParticipantDeparted = useCallback((...identifiers: (string | undefined | null)[]) => {
+    let changed = false;
     identifiers.forEach((id) => {
       if (id) {
         const clean = id.toLowerCase().trim();
-        if (clean) departedIdentitiesRef.current.delete(clean);
+        if (clean && departedMapRef.current.delete(clean)) {
+          changed = true;
+        }
       }
     });
+    if (changed) setDepartedRevision((v) => v + 1);
   }, []);
 
-  const isDeparted = useCallback((p?: { id?: string; identity?: string; username?: string; name?: string } | null) => {
-    if (!p) return false;
-    if (isLocalParticipant(p)) return false;
-    const set = departedIdentitiesRef.current;
-    if (set.size === 0) return false;
-    if (p.identity && set.has(p.identity.toLowerCase().trim())) return true;
-    if (p.username && set.has(p.username.toLowerCase().trim())) return true;
-    if (p.id && set.has(p.id.toLowerCase().trim())) return true;
-    if (p.name && set.has(p.name.toLowerCase().trim())) return true;
-    return false;
+  const getDepartureEntry = useCallback((p?: { id?: string; identity?: string; username?: string; name?: string } | null) => {
+    if (!p || isLocalParticipant(p)) return null;
+    const map = departedMapRef.current;
+    if (map.size === 0) return null;
+    const now = Date.now();
+    const keys = [p.identity, p.username, p.id, p.name]
+      .filter(Boolean)
+      .map((s) => s!.toLowerCase().trim());
+
+    for (const k of keys) {
+      const entry = map.get(k);
+      if (!entry) continue;
+      const ttl = entry.reason === "kick" ? 12_000 : 8_000;
+      if (now - entry.at > ttl) {
+        map.delete(k);
+        continue;
+      }
+      return entry;
+    }
+    return null;
   }, [isLocalParticipant]);
+
+  const isDeparted = useCallback((p?: { id?: string; identity?: string; username?: string; name?: string } | null) => {
+    return Boolean(getDepartureEntry(p));
+  }, [getDepartureEntry]);
 
   // User platform clearance & identity - guests NEVER receive elevated platform roles
   const myParticipant = participants.find((p) => isLocalParticipant(p));
@@ -2511,6 +2653,7 @@ export function JunctionRoom({
     lastPollTimeRef.current = now;
 
     try {
+      const pollStartedAt = Date.now();
       const pollParams = new URLSearchParams();
       if (myIdentity) pollParams.set("identity", myIdentity);
       pollParams.set("tabSessionId", getTabId());
@@ -2539,6 +2682,14 @@ export function JunctionRoom({
         }
         setParticipants((prev) => {
           const rawServerParticipants: JunctionParticipant[] = pollData.junction.participants || [];
+          // If a fresh poll started AFTER a "leave" event still shows the participant in DB,
+          // clear any stale departure mark so they never stay hidden.
+          for (const sp of rawServerParticipants) {
+            const dep = getDepartureEntry(sp);
+            if (dep && dep.reason === "leave" && pollStartedAt - dep.at > 1500) {
+              unmarkParticipantDeparted(sp.identity, sp.id, sp.username, sp.name);
+            }
+          }
           const serverParticipants = rawServerParticipants.filter((sp) => !isDeparted(sp));
           const localInServer = serverParticipants.some((sp) => isLocalParticipant(sp));
 
@@ -2590,8 +2741,10 @@ export function JunctionRoom({
 
             updated = [selfParticipant, ...updated];
 
-            // Re-sync with server DB if dropped so other peers can see us
-            if (isCurrentTabActiveOwner(junctionId)) {
+            // Re-sync with server DB if dropped (unless superseded by another tab) and notify all peers
+            const activeTabSession = getActiveTabSession();
+            const isSupersededByOtherTab = Boolean(activeTabSession && activeTabSession.tabId !== getTabId());
+            if (!isSupersededByOtherTab && (isCurrentTabActiveOwner(junctionId) || isLiveKitConnectedRef.current)) {
               getAuthHeaders().then((authHeaders) => {
                 fetch(`/api/junctions/${junctionId}`, {
                   method: "POST",
@@ -2616,7 +2769,19 @@ export function JunctionRoom({
                       connectionQuality: "excellent",
                     },
                   }),
-                }).catch(() => { });
+                })
+                  .then((r) => (r.ok ? r.json() : null))
+                  .then((rejoinData) => {
+                    if (rejoinData?.junction?.participants && !isRealUnmount.current) {
+                      const rejoinedSelf =
+                        rejoinData.junction.participants.find((p: any) => isLocalParticipant(p)) || selfParticipant;
+                      broadcastRoomUpdateRef.current({
+                        type: "room_participant_joined",
+                        payload: { participant: rejoinedSelf },
+                      });
+                    }
+                  })
+                  .catch(() => { });
               }).catch(() => { });
             }
           }
@@ -3030,9 +3195,9 @@ export function JunctionRoom({
 
         // Instant room ejection for all peers with zero lag
         if (action === "kick" || action === "ban") {
-          markParticipantDeparted(targetIdentity);
-          setParticipants((prev) => prev.filter((p) => p.identity?.toLowerCase() !== targetIdentity?.toLowerCase() && !isLocalIdentity(targetIdentity)));
-          setLiveKitRemoteParticipants((prev) => prev.filter((p) => p.identity?.toLowerCase() !== targetIdentity?.toLowerCase() && !isLocalIdentity(targetIdentity)));
+          markParticipantKicked(targetIdentity);
+          setParticipants((prev) => prev.filter((p) => p.identity?.toLowerCase() !== targetIdentity?.toLowerCase()));
+          setLiveKitRemoteParticipants((prev) => prev.filter((p) => p.identity?.toLowerCase() !== targetIdentity?.toLowerCase()));
         }
 
         pollJunction();
@@ -3140,7 +3305,7 @@ export function JunctionRoom({
         }
       } else if (type === "room_participant_joined" && payload?.participant) {
         const newP: JunctionParticipant = payload.participant;
-        unmarkParticipantDeparted(newP.identity, newP.id, newP.username);
+        unmarkParticipantDeparted(newP.identity, newP.id, newP.username, newP.name);
         const cleanTarget = (newP.identity || "").toLowerCase().trim();
         const cleanId = (newP.id || "").toLowerCase().trim();
         if (cleanTarget || cleanId) {
@@ -3199,19 +3364,13 @@ export function JunctionRoom({
       } else if (type === "room_participant_left" && payload) {
         const cleanTarget = (payload.identity || "").toLowerCase().trim();
         const cleanId = (payload.id || "").toLowerCase().trim();
+        // Never let a stale departure broadcast for the local user hide or evict ourselves
+        if (isLocalIdentity(cleanTarget) || isLocalIdentity(cleanId)) {
+          return;
+        }
         if (cleanTarget || cleanId) {
           markParticipantDeparted(cleanTarget, cleanId);
           setParticipants((prev) =>
-            prev.filter((p) => {
-              const pIdent = (p.identity || "").toLowerCase().trim();
-              const pId = (p.id || "").toLowerCase().trim();
-              const pUser = (p.username || "").toLowerCase().trim();
-              if (cleanTarget && (pIdent === cleanTarget || pId === cleanTarget || pUser === cleanTarget)) return false;
-              if (cleanId && (pIdent === cleanId || pId === cleanId || pUser === cleanId)) return false;
-              return true;
-            })
-          );
-          setLiveKitRemoteParticipants((prev) =>
             prev.filter((p) => {
               const pIdent = (p.identity || "").toLowerCase().trim();
               const pId = (p.id || "").toLowerCase().trim();
@@ -3599,7 +3758,15 @@ export function JunctionRoom({
           tabSessionId: getTabId(),
           joinNonce: joinNonceRef.current,
         }),
-      }).catch(() => {});
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((hbData) => {
+          // If server reports our DB row disappeared while we are still inside the room, immediately self-heal!
+          if (hbData && hbData.present === false && isMounted && !isLeavingRef.current) {
+            pollJunctionRef.current(true);
+          }
+        })
+        .catch(() => {});
     };
 
     const triggerDebouncedPoll = () => {
@@ -4178,19 +4345,34 @@ export function JunctionRoom({
     };
 
     const handlePageShow = (e: PageTransitionEvent) => {
-      if (
-        e.persisted &&
-        typeof window !== "undefined" &&
-        window.location.pathname.startsWith("/junction/")
-      ) {
+      if (e.persisted && typeof window !== "undefined") {
         hasSentUnloadBeacon.current = false;
-        retryJoin();
+        clearLeaveBeaconMark(junctionId, joinNonceRef.current);
+        if (
+          window.location.pathname.startsWith("/junction/") ||
+          hasJoinedSuccessfullyRef.current
+        ) {
+          retryJoin();
+        }
       }
     };
 
     const handleVisibility = () => {
       if (hasJoinedSuccessfullyRef.current) {
         const s = latestSessionRef.current;
+        if (document.visibilityState === "visible" && !isLeavingRef.current && hasSentUnloadBeacon.current) {
+          // Page is still alive after a cancelled unload / bfcache restore: recover session immediately
+          hasSentUnloadBeacon.current = false;
+          clearLeaveBeaconMark(junctionId, joinNonceRef.current);
+          if (s.myIdentity) {
+            claimJunctionSession(junctionId, s.myIdentity, undefined, {
+              participantId: s.myId,
+              userId: s.userId,
+              identities: getAllLocalIdentities(),
+              joinNonce: joinNonceRef.current,
+            });
+          }
+        }
         if (s.myIdentity && !isLeavingRef.current && !hasSentUnloadBeacon.current) {
           fetch(`/api/junctions/${junctionId}`, {
             method: "POST",
@@ -4204,7 +4386,14 @@ export function JunctionRoom({
               tabSessionId: getTabId(),
               joinNonce: joinNonceRef.current,
             }),
-          }).catch(() => {});
+          })
+            .then((res) => (res.ok ? res.json() : null))
+            .then((hbData) => {
+              if (hbData && hbData.present === false && !isLeavingRef.current) {
+                pollJunctionRef.current(true);
+              }
+            })
+            .catch(() => {});
         }
         if (document.visibilityState === "visible") {
           pollJunctionRef.current(true);
@@ -4212,14 +4401,12 @@ export function JunctionRoom({
       }
     };
 
-    window.addEventListener("beforeunload", handleUnload);
     window.addEventListener("pagehide", handleUnload);
     window.addEventListener("unload", handleUnload);
     window.addEventListener("pageshow", handlePageShow);
     document.addEventListener("visibilitychange", handleVisibility);
 
     return () => {
-      window.removeEventListener("beforeunload", handleUnload);
       window.removeEventListener("pagehide", handleUnload);
       window.removeEventListener("unload", handleUnload);
       window.removeEventListener("pageshow", handlePageShow);
@@ -4323,12 +4510,12 @@ export function JunctionRoom({
     // Optimistically update participants state case-insensitively
     const cleanTarget = targetIdentity.toLowerCase();
     if (modAction === "kick" || modAction === "ban") {
-      markParticipantDeparted(cleanTarget);
-      setLiveKitRemoteParticipants((prev) => prev.filter((p) => p.identity?.toLowerCase() !== cleanTarget && !isLocalIdentity(targetIdentity)));
+      markParticipantKicked(cleanTarget);
+      setLiveKitRemoteParticipants((prev) => prev.filter((p) => p.identity?.toLowerCase() !== cleanTarget));
     }
     setParticipants((prev) =>
       modAction === "kick" || modAction === "ban"
-        ? prev.filter((p) => p.identity?.toLowerCase() !== cleanTarget && !isLocalIdentity(targetIdentity))
+        ? prev.filter((p) => p.identity?.toLowerCase() !== cleanTarget)
         : prev.map((p) => {
           if (p.identity?.toLowerCase() === cleanTarget || (isLocalIdentity(targetIdentity) && isLocalParticipant(p))) {
             if (modAction === "mute") {
@@ -5298,6 +5485,7 @@ export function JunctionRoom({
   const isSomeoneSpeaking = activeSpeakers.length > 0;
   const isLocalInParticipants = participants.some((p) => isLocalParticipant(p)) || liveKitRemoteParticipants.some((p) => isLocalParticipant(p));
   const effectiveParticipants: JunctionParticipant[] = useMemo(() => {
+    void departedRevision;
     type TaggedParticipant = { data: JunctionParticipant; isAuthoritative: boolean };
     const list: TaggedParticipant[] = [];
 
@@ -5500,7 +5688,44 @@ export function JunctionRoom({
     activeSpeakers,
     isLocalParticipant,
     isDeparted,
+    departedRevision,
   ]);
+
+  // Self-healing reconciliation: if a participant is actively connected in LiveKit WebRTC,
+  // never let a stale "leave" mark keep them hidden on screen.
+  useEffect(() => {
+    if (liveKitRemoteParticipants.length === 0 || departedMapRef.current.size === 0) return;
+    const now = Date.now();
+    let shortestWaitMs: number | null = null;
+    const toUnmark: string[] = [];
+
+    for (const lp of liveKitRemoteParticipants) {
+      const dep = getDepartureEntry(lp);
+      if (!dep || dep.reason !== "leave") continue;
+      const elapsed = now - dep.at;
+      if (elapsed >= 1500) {
+        if (lp.identity) toUnmark.push(lp.identity);
+        if (lp.id) toUnmark.push(lp.id);
+        if (lp.username) toUnmark.push(lp.username);
+        if (lp.name) toUnmark.push(lp.name);
+      } else {
+        const remaining = 1550 - elapsed;
+        shortestWaitMs = shortestWaitMs === null ? remaining : Math.min(shortestWaitMs, remaining);
+      }
+    }
+
+    if (toUnmark.length > 0) {
+      unmarkParticipantDeparted(...toUnmark);
+    }
+
+    if (shortestWaitMs !== null) {
+      const timer = setTimeout(() => {
+        setDepartedRevision((v) => v + 1);
+      }, shortestWaitMs);
+      return () => clearTimeout(timer);
+    }
+  }, [liveKitRemoteParticipants, departedRevision, getDepartureEntry, unmarkParticipantDeparted]);
+
   const speakingParticipant = effectiveParticipants.find((p) => activeSpeakers.some((s) => s.toLowerCase() === (p.identity || p.id || "").toLowerCase())) || effectiveParticipants[0];
 
   // Only active participants are displayed on the stage.
@@ -5519,8 +5744,20 @@ export function JunctionRoom({
       return getPKey(a).localeCompare(getPKey(b));
     });
 
-    return sorted.slice(0, maxSeats);
-  }, [effectiveParticipants, junction?.maxParticipants, isPrivateRoom, isDeparted]);
+    if (sorted.length <= maxSeats) return sorted;
+
+    // Never silently hide an active local or LiveKit-connected participant on stage
+    const liveKitKeys = new Set(
+      liveKitRemoteParticipants.flatMap((lp) =>
+        [lp.identity, lp.id, lp.username].filter(Boolean).map((s) => s!.toLowerCase().trim())
+      )
+    );
+    return sorted.filter((p, idx) => {
+      if (idx < maxSeats || isLocalParticipant(p)) return true;
+      const pKeys = [p.identity, p.id, p.username].filter(Boolean).map((s) => s!.toLowerCase().trim());
+      return pKeys.some((k) => liveKitKeys.has(k));
+    });
+  }, [effectiveParticipants, liveKitRemoteParticipants, junction?.maxParticipants, isPrivateRoom, isDeparted, isLocalParticipant]);
 
   const handleAudioRecovery = useCallback(() => {
     const room = liveKitRoomRef.current;

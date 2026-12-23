@@ -37,11 +37,13 @@ export type TabSessionBusEvent =
 const STORAGE_KEY = "yapclub_active_junction_session";
 const CHANNEL_NAME = "yapclub_junction_session_bus";
 const HEARTBEAT_INTERVAL_MS = 3000;
-const HEARTBEAT_EXPIRY_MS = 10000; // 10s considered abandoned/crashed
+const HEARTBEAT_EXPIRY_MS = 120000; // 2m expiry so backgrounded/screen-off tabs are never prematurely invalidated
 
 let cachedTabId: string | null = null;
 let heartbeatTimer: any = null;
+let visibilityCleanup: (() => void) | null = null;
 let broadcastChannel: BroadcastChannel | null = null;
+let inMemoryClaimedSession: ActiveTabSession | null = null;
 
 /**
  * Get or initialize a stable tab ID for this browser tab.
@@ -103,14 +105,51 @@ export function getActiveTabSession(): ActiveTabSession | null {
 
 /**
  * Check if the current tab is the active owner of the given junction (or any junction).
+ * Self-heals if the localStorage heartbeat aged while this tab was backgrounded or screen-locked,
+ * as long as no other tab superseded it.
  */
 export function isCurrentTabActiveOwner(junctionId?: string): boolean {
-  const current = getActiveTabSession();
-  if (!current) return false;
+  if (typeof window === "undefined") return false;
   const myTabId = getTabId();
-  if (current.tabId !== myTabId) return false;
-  if (junctionId && current.junctionId !== junctionId) return false;
-  return true;
+
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed: ActiveTabSession = JSON.parse(raw);
+      const now = Date.now();
+      if (parsed.tabId && parsed.tabId !== myTabId) {
+        if (now - (parsed.lastHeartbeat || 0) <= HEARTBEAT_EXPIRY_MS) {
+          return false;
+        }
+        // Expired foreign session
+        localStorage.removeItem(STORAGE_KEY);
+      } else if (parsed.tabId === myTabId) {
+        if (junctionId && parsed.junctionId !== junctionId) return false;
+        parsed.lastHeartbeat = now;
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(parsed));
+        inMemoryClaimedSession = parsed;
+        return true;
+      }
+    }
+  } catch {}
+
+  if (
+    inMemoryClaimedSession &&
+    inMemoryClaimedSession.tabId === myTabId &&
+    (!junctionId || inMemoryClaimedSession.junctionId === junctionId)
+  ) {
+    const restored: ActiveTabSession = {
+      ...inMemoryClaimedSession,
+      lastHeartbeat: Date.now(),
+    };
+    inMemoryClaimedSession = restored;
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(restored));
+    } catch {}
+    return true;
+  }
+
+  return false;
 }
 
 const sentLeaveBeacons = new Set<string>();
@@ -210,6 +249,7 @@ export function claimJunctionSession(
   };
 
   clearLeaveBeaconMark(junctionId, session.joinNonce);
+  inMemoryClaimedSession = session;
 
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(session));
@@ -230,23 +270,53 @@ export function claimJunctionSession(
     channel?.postMessage(event);
   } catch {}
 
-  // Start heartbeat interval
-  if (heartbeatTimer) clearInterval(heartbeatTimer);
-  heartbeatTimer = setInterval(() => {
+  const refreshOwnHeartbeat = () => {
     try {
-      const active = getActiveTabSession();
-      if (active && active.tabId === myTabId && active.junctionId === junctionId) {
-        active.lastHeartbeat = Date.now();
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(active));
-      } else {
-        // We are no longer the owner
-        if (heartbeatTimer) {
-          clearInterval(heartbeatTimer);
-          heartbeatTimer = null;
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const active = JSON.parse(raw) as ActiveTabSession;
+        if (active && active.tabId === myTabId && active.junctionId === junctionId) {
+          active.lastHeartbeat = Date.now();
+          inMemoryClaimedSession = active;
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(active));
+          return;
+        }
+        if (active && active.tabId !== myTabId && Date.now() - (active.lastHeartbeat || 0) <= HEARTBEAT_EXPIRY_MS) {
+          // Another tab actively owns the session now
+          inMemoryClaimedSession = null;
+          if (heartbeatTimer) {
+            clearInterval(heartbeatTimer);
+            heartbeatTimer = null;
+          }
+          visibilityCleanup?.();
+          visibilityCleanup = null;
+          return;
         }
       }
+      if (inMemoryClaimedSession && inMemoryClaimedSession.tabId === myTabId && inMemoryClaimedSession.junctionId === junctionId) {
+        const refreshed = { ...inMemoryClaimedSession, lastHeartbeat: Date.now() };
+        inMemoryClaimedSession = refreshed;
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(refreshed));
+      }
     } catch {}
-  }, HEARTBEAT_INTERVAL_MS);
+  };
+
+  // Start heartbeat interval
+  if (heartbeatTimer) clearInterval(heartbeatTimer);
+  heartbeatTimer = setInterval(refreshOwnHeartbeat, HEARTBEAT_INTERVAL_MS);
+
+  visibilityCleanup?.();
+  const onWake = () => {
+    if (document.visibilityState === "visible") {
+      refreshOwnHeartbeat();
+    }
+  };
+  document.addEventListener("visibilitychange", onWake);
+  window.addEventListener("focus", refreshOwnHeartbeat);
+  visibilityCleanup = () => {
+    document.removeEventListener("visibilitychange", onWake);
+    window.removeEventListener("focus", refreshOwnHeartbeat);
+  };
 }
 
 /**
@@ -256,10 +326,16 @@ export function releaseJunctionSession(junctionId?: string): void {
   if (typeof window === "undefined") return;
   const myTabId = getTabId();
 
+  if (!junctionId || inMemoryClaimedSession?.junctionId === junctionId) {
+    inMemoryClaimedSession = null;
+  }
+
   if (heartbeatTimer) {
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;
   }
+  visibilityCleanup?.();
+  visibilityCleanup = null;
 
   const current = getActiveTabSession();
   if (current && current.tabId === myTabId) {
@@ -299,6 +375,7 @@ export function listenToTabSessionEvents(callbacks: {
 
     if (data.type === "SESSION_CLAIMED") {
       if (data.tabId !== myTabId) {
+        inMemoryClaimedSession = null;
         callbacks.onSuperseded(data);
       }
     } else if (data.type === "SESSION_RELEASED") {
@@ -320,6 +397,7 @@ export function listenToTabSessionEvents(callbacks: {
         try {
           const session = JSON.parse(e.newValue) as ActiveTabSession;
           if (session && session.tabId !== myTabId) {
+            inMemoryClaimedSession = null;
             callbacks.onSuperseded({
               type: "SESSION_CLAIMED",
               tabId: session.tabId,

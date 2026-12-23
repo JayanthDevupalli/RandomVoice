@@ -113,14 +113,16 @@ export async function POST(
           ].filter(Boolean)
         )
       );
+      let present = true;
       if (allIdentities.length > 0) {
-        await touchParticipantHeartbeat(params.id, identity || allIdentities[0], {
+        const res = await touchParticipantHeartbeat(params.id, identity || allIdentities[0], {
           identities: allIdentities,
           tabSessionId,
           joinNonce,
         });
+        present = res.present;
       }
-      return NextResponse.json({ ok: true });
+      return NextResponse.json({ ok: true, present });
     }
 
     if (action === "join") {

@@ -134,10 +134,10 @@ interface ParticipantRow {
   reported_by: string[];
 }
 
-const JOIN_GRACE_MS = 25_000;
-const LIVEKIT_ABSENT_STALE_MS = 25_000;
-const DEMO_FALLBACK_STALE_MS = 45_000;
-const LIVEKIT_ERROR_FALLBACK_STALE_MS = 90_000;
+const JOIN_GRACE_MS = 30_000;
+const LIVEKIT_ABSENT_STALE_MS = 45_000;
+const DEMO_FALLBACK_STALE_MS = 120_000;
+const LIVEKIT_ERROR_FALLBACK_STALE_MS = 120_000;
 const HEARTBEAT_DB_THROTTLE_MS = 7_000;
 
 function encodeParticipantSessionMeta(
@@ -542,26 +542,40 @@ async function fetchJunctionWithParticipants(junctionId: string): Promise<Juncti
   if (hasStaleCandidate) {
     const realLiveKit = isRealLiveKitConfigured();
     const liveKitIdentities = realLiveKit ? await getActiveLiveKitParticipants(junctionId) : null;
-    const staleThreshold = realLiveKit
-      ? (liveKitIdentities !== null ? LIVEKIT_ABSENT_STALE_MS : LIVEKIT_ERROR_FALLBACK_STALE_MS)
-      : DEMO_FALLBACK_STALE_MS;
+    // If real LiveKit is configured but the API timed out/errored (null), NEVER purge active participants blindly.
+    const canPurgeStale = !realLiveKit || liveKitIdentities !== null;
+    const staleThreshold = realLiveKit ? LIVEKIT_ABSENT_STALE_MS : DEMO_FALLBACK_STALE_MS;
 
-    const purgedRows: ParticipantRow[] = [];
-    participants = nonBannedParticipants.filter((p) => {
-      const joinedAt = typeof p.joined_at === "number" ? p.joined_at : Number(p.joined_at) || 0;
-      const lastHb = getEffectiveLastHeartbeat(junctionId, p);
-      if (checkNow - joinedAt <= JOIN_GRACE_MS || checkNow - lastHb <= staleThreshold) {
-        return true;
-      }
-      if (liveKitIdentities !== null && isParticipantConnectedInLiveKit(p, liveKitIdentities)) {
-        return true;
-      }
-      purgedRows.push(p);
-      return false;
-    });
+    if (canPurgeStale) {
+      const purgedRows: ParticipantRow[] = [];
+      participants = nonBannedParticipants.filter((p) => {
+        const joinedAt = typeof p.joined_at === "number" ? p.joined_at : Number(p.joined_at) || 0;
+        const lastHb = getEffectiveLastHeartbeat(junctionId, p);
+        if (checkNow - joinedAt <= JOIN_GRACE_MS || checkNow - lastHb <= staleThreshold) {
+          return true;
+        }
+        if (liveKitIdentities !== null && isParticipantConnectedInLiveKit(p, liveKitIdentities)) {
+          // Keep in-memory heartbeat fresh while LiveKit confirms peer is still connected (e.g. off-screen talk)
+          const cleanIdent = (p.identity || "").trim().toLowerCase();
+          if (cleanIdent) {
+            const key = `${junctionId}:${cleanIdent}`;
+            const cur = activeParticipantTabs.get(key);
+            activeParticipantTabs.set(key, {
+              tabSessionId: cur?.tabSessionId || "",
+              joinNonce: cur?.joinNonce || "",
+              updatedAt: checkNow,
+              lastDbWriteAt: cur?.lastDbWriteAt || checkNow,
+            });
+          }
+          return true;
+        }
+        purgedRows.push(p);
+        return false;
+      });
 
-    if (purgedRows.length > 0) {
-      await purgeGhostParticipantRows(junctionId, purgedRows, jRow as JunctionRow, participants.length === 0);
+      if (purgedRows.length > 0) {
+        await purgeGhostParticipantRows(junctionId, purgedRows, jRow as JunctionRow, participants.length === 0);
+      }
     }
   }
 
@@ -719,8 +733,8 @@ export async function touchParticipantHeartbeat(
   junctionId: string,
   identity: string,
   extra?: { identities?: string[]; tabSessionId?: string; joinNonce?: string }
-) {
-  if (!junctionId || !identity) return;
+): Promise<{ present: boolean }> {
+  if (!junctionId || !identity) return { present: true };
   const now = Date.now();
   const clean = identity.trim().toLowerCase();
   const sessionKey = `${junctionId}:${clean}`;
@@ -737,25 +751,44 @@ export async function touchParticipantHeartbeat(
     lastDbWriteAt: shouldWriteDb ? now : (existing?.lastDbWriteAt || now),
   });
 
-  if (!shouldWriteDb) return;
+  if (!shouldWriteDb) return { present: true };
 
   try {
     const candidates = Array.from(
       new Set([identity.trim(), ...(extra?.identities || []).map((s) => s.trim())].filter(Boolean))
     );
-    if (candidates.length === 0) return;
+    if (candidates.length === 0) return { present: true };
 
-    const { data: rows } = await supabase
+    let { data: rows, error: rowsErr } = await supabase
       .from("junction_participants")
       .select("id, identity, card_pattern")
       .eq("junction_id", junctionId);
 
+    if (
+      rowsErr &&
+      (rowsErr.message?.includes("card_pattern") ||
+        (rowsErr as any).details?.includes("card_pattern"))
+    ) {
+      const retry = await supabase
+        .from("junction_participants")
+        .select("id, identity")
+        .eq("junction_id", junctionId);
+      rows = retry.data as any;
+      rowsErr = retry.error;
+    }
+
+    if (rowsErr || !rows) return { present: true };
+
     const cleanCandidates = new Set(candidates.map((c) => c.toLowerCase()));
-    const matchingRows = (rows || []).filter((r: any) => {
+    const matchingRows = rows.filter((r: any) => {
       const rIdent = (r.identity || "").trim().toLowerCase();
       const rId = (r.id || "").trim().toLowerCase();
       return cleanCandidates.has(rIdent) || cleanCandidates.has(rId);
     });
+
+    if (matchingRows.length === 0) {
+      return { present: false };
+    }
 
     for (const row of matchingRows as any[]) {
       const parsed = parseParticipantSessionMeta(row.card_pattern);
@@ -770,7 +803,10 @@ export async function touchParticipantHeartbeat(
         .update({ card_pattern: encodeParticipantSessionMeta(now, nextNonce, nextTabId) })
         .eq("id", row.id);
     }
-  } catch {}
+    return { present: true };
+  } catch {
+    return { present: true };
+  }
 }
 
 // ─── Fast In-Memory Cache for Lobby ──────────────────────────────────────────
@@ -958,64 +994,69 @@ export async function getAllJunctions(): Promise<Junction[]> {
     const activeRooms = realLiveKit ? await getActiveLiveKitRooms() : null;
     const roomParticipantsMap = new Map<string, Set<string> | null>();
 
-    if (realLiveKit && activeRooms !== null) {
-      const nonEmptyStaleJunctions = staleJunctionIds.filter((jId) => (activeRooms.get(jId) ?? 0) > 0);
-      if (nonEmptyStaleJunctions.length > 0) {
-        await Promise.all(
-          nonEmptyStaleJunctions.map(async (jId) => {
-            roomParticipantsMap.set(jId, await getActiveLiveKitParticipants(jId));
-          })
-        );
-      }
-    }
-
-    const rowMapByJunction = new Map(activeJRows.map((r) => [r.id, r]));
-
-    for (const jId of staleJunctionIds) {
-      const list = participantsByJunction[jId] || [];
-      let lkIdentities: Set<string> | null = null;
-      let lkConfirmedEmpty = false;
-      let staleThreshold = DEMO_FALLBACK_STALE_MS;
-
-      if (realLiveKit) {
-        if (activeRooms === null) {
-          staleThreshold = LIVEKIT_ERROR_FALLBACK_STALE_MS;
-        } else if ((activeRooms.get(jId) ?? 0) === 0) {
-          lkConfirmedEmpty = true;
-          staleThreshold = LIVEKIT_ABSENT_STALE_MS;
-        } else {
-          lkIdentities = roomParticipantsMap.get(jId) ?? null;
-          staleThreshold = lkIdentities !== null ? LIVEKIT_ABSENT_STALE_MS : LIVEKIT_ERROR_FALLBACK_STALE_MS;
+    // Never purge participants if LiveKit is configured but listRooms failed/timed out (activeRooms === null)
+    if (!realLiveKit || activeRooms !== null) {
+      if (realLiveKit && activeRooms !== null) {
+        const nonEmptyStaleJunctions = staleJunctionIds.filter((jId) => (activeRooms.get(jId) ?? 0) > 0);
+        if (nonEmptyStaleJunctions.length > 0) {
+          await Promise.all(
+            nonEmptyStaleJunctions.map(async (jId) => {
+              roomParticipantsMap.set(jId, await getActiveLiveKitParticipants(jId));
+            })
+          );
         }
       }
 
-      const ghosts: ParticipantRow[] = [];
-      const alive: ParticipantRow[] = [];
-      for (const p of list) {
-        const joinedAt = typeof p.joined_at === "number" ? p.joined_at : Number(p.joined_at) || 0;
-        const lastHb = getEffectiveLastHeartbeat(jId, p);
-        if (now - joinedAt <= JOIN_GRACE_MS || now - lastHb <= staleThreshold) {
-          alive.push(p);
-          continue;
-        }
-        if (lkConfirmedEmpty) {
-          ghosts.push(p);
-          continue;
-        }
-        if (lkIdentities !== null) {
-          if (isParticipantConnectedInLiveKit(p, lkIdentities)) {
-            alive.push(p);
+      const rowMapByJunction = new Map(activeJRows.map((r) => [r.id, r]));
+
+      for (const jId of staleJunctionIds) {
+        const list = participantsByJunction[jId] || [];
+        let lkIdentities: Set<string> | null = null;
+        let lkConfirmedEmpty = false;
+        let staleThreshold = DEMO_FALLBACK_STALE_MS;
+
+        if (realLiveKit && activeRooms !== null) {
+          if ((activeRooms.get(jId) ?? 0) === 0) {
+            lkConfirmedEmpty = true;
+            staleThreshold = LIVEKIT_ABSENT_STALE_MS;
           } else {
-            ghosts.push(p);
+            lkIdentities = roomParticipantsMap.get(jId) ?? null;
+            // If listParticipants failed for this room, skip purging this room
+            if (lkIdentities === null) {
+              continue;
+            }
+            staleThreshold = LIVEKIT_ABSENT_STALE_MS;
           }
-          continue;
         }
-        ghosts.push(p);
-      }
 
-      if (ghosts.length > 0) {
-        participantsByJunction[jId] = alive;
-        await purgeGhostParticipantRows(jId, ghosts, rowMapByJunction.get(jId), alive.length === 0);
+        const ghosts: ParticipantRow[] = [];
+        const alive: ParticipantRow[] = [];
+        for (const p of list) {
+          const joinedAt = typeof p.joined_at === "number" ? p.joined_at : Number(p.joined_at) || 0;
+          const lastHb = getEffectiveLastHeartbeat(jId, p);
+          if (now - joinedAt <= JOIN_GRACE_MS || now - lastHb <= staleThreshold) {
+            alive.push(p);
+            continue;
+          }
+          if (lkConfirmedEmpty) {
+            ghosts.push(p);
+            continue;
+          }
+          if (lkIdentities !== null) {
+            if (isParticipantConnectedInLiveKit(p, lkIdentities)) {
+              alive.push(p);
+            } else {
+              ghosts.push(p);
+            }
+            continue;
+          }
+          ghosts.push(p);
+        }
+
+        if (ghosts.length > 0) {
+          participantsByJunction[jId] = alive;
+          await purgeGhostParticipantRows(jId, ghosts, rowMapByJunction.get(jId), alive.length === 0);
+        }
       }
     }
   }
@@ -1449,7 +1490,7 @@ export async function removeParticipantFromJunction(
   // 1. Fetch current participants of this junction to find matches by unique identity or id
   let { data: currentParticipants, error: fetchErr } = await supabase
     .from("junction_participants")
-    .select("id, identity, name, card_pattern")
+    .select("id, identity, name, card_pattern, joined_at")
     .eq("junction_id", junctionId);
 
   if (
@@ -1459,7 +1500,7 @@ export async function removeParticipantFromJunction(
   ) {
     const retry = await supabase
       .from("junction_participants")
-      .select("id, identity, name")
+      .select("id, identity, name, joined_at")
       .eq("junction_id", junctionId);
     currentParticipants = retry.data as any;
     fetchErr = retry.error;
@@ -1488,14 +1529,35 @@ export async function removeParticipantFromJunction(
   // (protects against DUPLICATE_IDENTITY tab-takeover races where the old tab's disconnect arrives after new tab joined).
   if (
     matchedRows.length > 0 &&
-    (extra?.source === "peer_eviction" || extra?.source === "livekit_webhook") &&
-    isRealLiveKitConfigured()
+    (extra?.source === "peer_eviction" || extra?.source === "livekit_webhook")
   ) {
-    const lkIdentities = await getActiveLiveKitParticipants(junctionId);
-    if (lkIdentities !== null) {
-      matchedRows = matchedRows.filter((p: any) => !isParticipantConnectedInLiveKit(p, lkIdentities));
-      if (matchedRows.length === 0) {
+    const realLiveKit = isRealLiveKitConfigured();
+    if (!realLiveKit) {
+      // Without real LiveKit media server confirmation, never let peer_eviction delete an active participant
+      if (extra?.source === "peer_eviction") {
         return;
+      }
+    } else {
+      const lkIdentities = await getActiveLiveKitParticipants(junctionId);
+      if (lkIdentities !== null) {
+        matchedRows = matchedRows.filter((p: any) => !isParticipantConnectedInLiveKit(p, lkIdentities));
+        if (matchedRows.length === 0) {
+          return;
+        }
+      } else {
+        // LiveKit API unreachable/timed out: never allow peer_eviction to delete blindly,
+        // and for webhooks protect recently-active participants (within 20s heartbeat/join).
+        if (extra?.source === "peer_eviction") {
+          return;
+        }
+        const nowCheck = Date.now();
+        matchedRows = matchedRows.filter((p: any) => {
+          const lastHb = getEffectiveLastHeartbeat(junctionId, p);
+          return nowCheck - lastHb > 20_000;
+        });
+        if (matchedRows.length === 0) {
+          return;
+        }
       }
     }
   }

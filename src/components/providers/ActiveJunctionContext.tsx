@@ -12,6 +12,7 @@ import {
   sendLeaveBeacon,
   markLeaveBeaconSent,
   hasLeaveBeaconBeenSent,
+  clearLeaveBeaconMark,
 } from "@/lib/junction-tab-coordinator";
 
 interface ActiveJunctionContextType {
@@ -147,6 +148,7 @@ export function ActiveJunctionProvider({ children }: { children: React.ReactNode
         if (window.location.pathname.startsWith("/junction/")) {
           const urlId = window.location.pathname.split("/junction/")[1]?.split("/")[0];
           if (urlId) {
+            clearLeaveBeaconMark(urlId);
             sessionStorage.setItem("yapclub_active_junction_id", urlId);
             setActiveJunctionIdState(urlId);
           }
@@ -156,12 +158,10 @@ export function ActiveJunctionProvider({ children }: { children: React.ReactNode
       }
     };
 
-    window.addEventListener("beforeunload", handleUnload);
     window.addEventListener("pagehide", handleUnload);
     window.addEventListener("unload", handleUnload);
     window.addEventListener("pageshow", handlePageShow);
     return () => {
-      window.removeEventListener("beforeunload", handleUnload);
       window.removeEventListener("pagehide", handleUnload);
       window.removeEventListener("unload", handleUnload);
       window.removeEventListener("pageshow", handlePageShow);
