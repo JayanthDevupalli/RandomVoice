@@ -16,7 +16,7 @@ import { useBackgroundVoiceKeepAlive } from "@/hooks/useBackgroundVoiceKeepAlive
 import { LiveKitBackgroundAudioGuard } from "./LiveKitBackgroundAudioGuard";
 import { useActiveJunction } from "@/components/providers/ActiveJunctionContext";
 import { LiveKitRoom, useTracks, useLocalParticipant, useRemoteParticipants, useRoomContext, useConnectionState, AudioTrack, StartAudio } from "@livekit/components-react";
-import { Track, RoomEvent, ConnectionState } from "livekit-client";
+import { Track, RoomEvent, ConnectionState, DisconnectReason } from "livekit-client";
 import {
   getTabId,
   getActiveTabSession,
@@ -125,6 +125,30 @@ interface InRoomPopupMessage {
 
 // Backward compatible alias
 const EMOJI_REACTIONS = FRIENDS_EMOJI_REACTIONS;
+
+const LIVEKIT_ROOM_OPTIONS = {
+  dynacast: false,
+  adaptiveStream: false,
+  singlePeerConnection: true,
+  disconnectOnPageLeave: true,
+  publishDefaults: {
+    stopMicTrackOnMute: false,
+    dtx: true,
+    red: true,
+  },
+  audioCaptureDefaults: {
+    noiseSuppression: true,
+    echoCancellation: true,
+    autoGainControl: true,
+  },
+};
+
+const LIVEKIT_CONNECT_OPTIONS = {
+  autoSubscribe: true,
+  maxRetries: 3,
+  peerConnectionTimeout: 10000,
+  websocketTimeout: 10000,
+};
 
 function RemoteAudioPipeline({
   participantVolumes,
@@ -544,25 +568,56 @@ function LiveKitDataSync({
 
 function RoomLifecycleListener({
   onRoomInstance,
+  onSignalConnected,
   onConnected,
+  onDisconnected,
+  onConnectionStateChange,
 }: {
   onRoomInstance: (room: any) => void;
+  onSignalConnected?: () => void;
   onConnected: () => void;
+  onDisconnected?: (reason?: DisconnectReason) => void;
+  onConnectionStateChange?: (state: ConnectionState) => void;
 }) {
   const room = useRoomContext();
   const connectionState = useConnectionState();
 
-  useEffect(() => {
-    if (room) {
-      onRoomInstance(room);
-    }
-  }, [room, onRoomInstance]);
+  const onRoomInstanceRef = useRef(onRoomInstance);
+  onRoomInstanceRef.current = onRoomInstance;
+  const onSignalConnectedRef = useRef(onSignalConnected);
+  onSignalConnectedRef.current = onSignalConnected;
+  const onConnectedRef = useRef(onConnected);
+  onConnectedRef.current = onConnected;
+  const onDisconnectedRef = useRef(onDisconnected);
+  onDisconnectedRef.current = onDisconnected;
+  const onConnectionStateChangeRef = useRef(onConnectionStateChange);
+  onConnectionStateChangeRef.current = onConnectionStateChange;
 
   useEffect(() => {
+    if (!room) return;
+    onRoomInstanceRef.current(room);
+
+    const handleSignalConnected = () => {
+      onSignalConnectedRef.current?.();
+    };
+    const handleDisconnected = (reason?: DisconnectReason) => {
+      onDisconnectedRef.current?.(reason);
+    };
+
+    room.on(RoomEvent.SignalConnected, handleSignalConnected);
+    room.on(RoomEvent.Disconnected, handleDisconnected);
+    return () => {
+      room.off(RoomEvent.SignalConnected, handleSignalConnected);
+      room.off(RoomEvent.Disconnected, handleDisconnected);
+    };
+  }, [room]);
+
+  useEffect(() => {
+    onConnectionStateChangeRef.current?.(connectionState);
     if (connectionState === ConnectionState.Connected) {
-      onConnected();
+      onConnectedRef.current();
     }
-  }, [connectionState, onConnected]);
+  }, [connectionState]);
 
   return null;
 }
@@ -594,12 +649,70 @@ export function JunctionRoom({
 
   // Secure connection staging & clean exit state
   const [isConnectingOverlayOpen, setIsConnectingOverlayOpen] = useState(true);
-  const [connectionStep, setConnectionStep] = useState<"auth" | "allocating" | "handshaking" | "connected">("auth");
-  const [connectionProgress, setConnectionProgress] = useState<number>(35);
+  const [connectionStep, setConnectionStep] = useState<"auth" | "allocating" | "handshaking" | "connected" | "error">("auth");
+  const [connectionProgress, setConnectionProgress] = useState<number>(15);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [connectionElapsedMs, setConnectionElapsedMs] = useState<number>(0);
   const [isLeaving, setIsLeaving] = useState(false);
   const [exitStep, setExitStep] = useState<"disconnecting" | "ended">("disconnecting");
+  const [leaveElapsedMs, setLeaveElapsedMs] = useState<number>(0);
   const liveKitRoomRef = useRef<any>(null);
   const isLiveKitConnectedRef = useRef(false);
+  const isLiveKitConfiguredRef = useRef(true);
+  const connectStartedAtRef = useRef<number>(Date.now());
+  const leaveStartedAtRef = useRef<number>(0);
+  const connectRetryCountRef = useRef<number>(0);
+  const connectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const overlayCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const musicSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const chatSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isRetryingConnectionRef = useRef<boolean>(false);
+  const liveKitDisconnectResolveRef = useRef<(() => void) | null>(null);
+
+  const clearConnectionTimers = useCallback(() => {
+    if (connectTimeoutRef.current) {
+      clearTimeout(connectTimeoutRef.current);
+      connectTimeoutRef.current = null;
+    }
+    if (overlayCloseTimerRef.current) {
+      clearTimeout(overlayCloseTimerRef.current);
+      overlayCloseTimerRef.current = null;
+    }
+    if (musicSyncTimerRef.current) {
+      clearTimeout(musicSyncTimerRef.current);
+      musicSyncTimerRef.current = null;
+    }
+    if (chatSyncTimerRef.current) {
+      clearTimeout(chatSyncTimerRef.current);
+      chatSyncTimerRef.current = null;
+    }
+  }, []);
+
+  // Live elapsed timer for connecting overlay (updates only while actively connecting)
+  useEffect(() => {
+    if (!isConnectingOverlayOpen || connectionStep === "connected" || connectionStep === "error") {
+      return;
+    }
+    const tick = () => {
+      setConnectionElapsedMs(Math.max(0, Date.now() - connectStartedAtRef.current));
+    };
+    tick();
+    const id = setInterval(tick, 100);
+    return () => clearInterval(id);
+  }, [isConnectingOverlayOpen, connectionStep]);
+
+  // Live elapsed timer for leaving overlay (updates only while actively disconnecting)
+  useEffect(() => {
+    if (!isLeaving || exitStep !== "disconnecting") {
+      return;
+    }
+    const tick = () => {
+      setLeaveElapsedMs(Math.max(0, Date.now() - leaveStartedAtRef.current));
+    };
+    tick();
+    const id = setInterval(tick, 100);
+    return () => clearInterval(id);
+  }, [isLeaving, exitStep]);
 
   // LiveKit real-time remote participants state for zero-latency card synchronization
   const [liveKitRemoteParticipants, setLiveKitRemoteParticipants] = useState<JunctionParticipant[]>([]);
@@ -1520,7 +1633,13 @@ export function JunctionRoom({
 
   // Direct Instant Junction Shifting
   const handleShiftJunction = (targetJunctionId: string, targetName: string) => {
-    if (targetJunctionId === junctionId || isSwitchingRoomId) return;
+    if (targetJunctionId === junctionId || isSwitchingRoomId || isLeavingRef.current) return;
+
+    isLeavingRef.current = true;
+    hasJoinedSuccessfullyRef.current = false;
+    joinedJunctionIdRef.current = null;
+    isLiveKitConnectedRef.current = false;
+    clearConnectionTimers();
 
     setIsSwitchingRoomId(targetJunctionId);
     setSwitchingRoomName(targetName);
@@ -1549,6 +1668,9 @@ export function JunctionRoom({
       mediaStream.getTracks().forEach((t) => t.stop());
     }
 
+    setLiveKitToken(null);
+    setLiveKitUrl(null);
+
     // 2. Broadcast departure to current room peers so user card disappears right away
     broadcastRoomUpdate({
       type: "room_participant_left",
@@ -1558,6 +1680,29 @@ export function JunctionRoom({
     if (typeof window !== "undefined") {
       sessionStorage.removeItem(`junction_mod_muted_${junctionId}`);
       sessionStorage.removeItem(`junction_role_${junctionId}`);
+      try {
+        const cachedStr = sessionStorage.getItem("yapclub_cached_junctions");
+        if (cachedStr) {
+          const list: Junction[] = JSON.parse(cachedStr);
+          const updatedList = list.map((j) => {
+            if (j.id === junctionId) {
+              const remaining = (j.participants || []).filter(
+                (p) =>
+                  (p.identity || "").toLowerCase().trim() !== myIdentity.toLowerCase().trim() &&
+                  (p.id || "").toLowerCase().trim() !== (myId || "").toLowerCase().trim()
+              );
+              return {
+                ...j,
+                participants: remaining,
+                currentCount: remaining.length,
+                moderatorIdentity: remaining.length === 0 ? "" : j.moderatorIdentity,
+              };
+            }
+            return j;
+          });
+          sessionStorage.setItem("yapclub_cached_junctions", JSON.stringify(updatedList));
+        }
+      } catch { }
     }
 
     // 3. Fire-and-forget database leave request in the background
@@ -3695,28 +3840,141 @@ export function JunctionRoom({
     unmarkParticipantDeparted(ident, extraId);
   }, [unmarkParticipantDeparted]);
 
+  const handleLiveKitSignalConnected = useCallback(() => {
+    if (isLeavingRef.current || isRealUnmount.current) return;
+    setConnectionStep((prev) => (prev === "connected" ? prev : "handshaking"));
+    setConnectionProgress((prev) => (prev < 90 ? 90 : prev));
+  }, []);
+
   const handleLiveKitConnected = useCallback(() => {
+    if (isLeavingRef.current || isRealUnmount.current) return;
+    if (connectTimeoutRef.current) {
+      clearTimeout(connectTimeoutRef.current);
+      connectTimeoutRef.current = null;
+    }
+    if (overlayCloseTimerRef.current) {
+      clearTimeout(overlayCloseTimerRef.current);
+      overlayCloseTimerRef.current = null;
+    }
+    if (musicSyncTimerRef.current) {
+      clearTimeout(musicSyncTimerRef.current);
+      musicSyncTimerRef.current = null;
+    }
+
     isLiveKitConnectedRef.current = true;
+    isRetryingConnectionRef.current = false;
+    connectRetryCountRef.current = 0;
+    setConnectionError(null);
+    setConnectionElapsedMs(Math.max(0, Date.now() - connectStartedAtRef.current));
     setConnectionStep("connected");
     setConnectionProgress(100);
-    setTimeout(() => {
+
+    overlayCloseTimerRef.current = setTimeout(() => {
+      overlayCloseTimerRef.current = null;
+      if (isRealUnmount.current || isLeavingRef.current) return;
       setIsConnectingOverlayOpen(false);
       // Ask peers for current room music state and recent chat context upon connecting
       broadcastRoomUpdate({ type: "music_sync_request" });
-      // Retry once after 1.5s in case the peer data channel / Supabase subscription wasn't ready yet
-      setTimeout(() => {
-        if (!musicStateRef.current.isActive) {
+      // Retry once after 1.2s in case the peer data channel / Supabase subscription wasn't ready yet
+      musicSyncTimerRef.current = setTimeout(() => {
+        musicSyncTimerRef.current = null;
+        if (!musicStateRef.current.isActive && !isLeavingRef.current && !isRealUnmount.current) {
           broadcastRoomUpdate({ type: "music_sync_request" });
         }
-      }, 1500);
+      }, 1200);
       if (!hasSyncedChatHistoryRef.current && !isWaitingRoomRef.current) {
         broadcastRoomUpdate({
           type: "chat_sync_request",
           payload: { requesterIdentity: myIdentity },
         });
       }
-    }, 100);
+    }, 140);
   }, [broadcastRoomUpdate, myIdentity]);
+
+  const handleLiveKitConnectionFailure = useCallback((reasonMessage?: string) => {
+    if (isLeavingRef.current || isRealUnmount.current || isWaitingRoomRef.current || kickedNoticeRef.current) {
+      return;
+    }
+    if (connectTimeoutRef.current) {
+      clearTimeout(connectTimeoutRef.current);
+      connectTimeoutRef.current = null;
+    }
+
+    if (connectRetryCountRef.current < 2) {
+      connectRetryCountRef.current += 1;
+      isRetryingConnectionRef.current = true;
+      setLiveKitToken(null);
+      setLiveKitUrl(null);
+      setConnectionError(null);
+      setConnectionStep("handshaking");
+      setConnectionProgress(65);
+      setIsConnectingOverlayOpen(true);
+      retryJoin();
+      return;
+    }
+
+    isRetryingConnectionRef.current = false;
+    setConnectionStep("error");
+    setConnectionError(reasonMessage || "Unable to establish voice connection. Please check your network and retry.");
+    setIsConnectingOverlayOpen(true);
+  }, [retryJoin]);
+
+  const handleLiveKitDisconnected = useCallback((reason?: DisconnectReason) => {
+    if (liveKitDisconnectResolveRef.current) {
+      liveKitDisconnectResolveRef.current();
+      liveKitDisconnectResolveRef.current = null;
+    }
+    const wasConnected = isLiveKitConnectedRef.current;
+    isLiveKitConnectedRef.current = false;
+
+    if (
+      isLeavingRef.current ||
+      isRealUnmount.current ||
+      isRetryingConnectionRef.current ||
+      isSwitchingRoomId ||
+      kickedNoticeRef.current ||
+      isWaitingRoomRef.current
+    ) {
+      return;
+    }
+
+    if (reason === DisconnectReason.PARTICIPANT_REMOVED || reason === DisconnectReason.ROOM_DELETED) {
+      pollJunctionRef.current(true);
+      return;
+    }
+
+    if (reason === DisconnectReason.DUPLICATE_IDENTITY) {
+      if (!isCurrentTabActiveOwner(junctionId)) {
+        return;
+      }
+    }
+
+    if (!isLiveKitConfiguredRef.current) {
+      return;
+    }
+
+    if (wasConnected) {
+      // Mid-call unexpected disconnect after LiveKit exhausted built-in retries: recover cleanly
+      connectStartedAtRef.current = Date.now();
+      setConnectionElapsedMs(0);
+      connectRetryCountRef.current = 0;
+    }
+    handleLiveKitConnectionFailure("Voice connection interrupted. Reconnecting...");
+  }, [junctionId, isSwitchingRoomId, handleLiveKitConnectionFailure]);
+
+  const handleManualRetryConnection = useCallback(() => {
+    connectStartedAtRef.current = Date.now();
+    setConnectionElapsedMs(0);
+    connectRetryCountRef.current = 0;
+    isRetryingConnectionRef.current = true;
+    setConnectionError(null);
+    setConnectionStep("auth");
+    setConnectionProgress(15);
+    setLiveKitToken(null);
+    setLiveKitUrl(null);
+    setIsConnectingOverlayOpen(true);
+    retryJoin();
+  }, [retryJoin]);
 
   const pollJunctionRef = useRef(pollJunction);
   pollJunctionRef.current = pollJunction;
@@ -3931,8 +4189,10 @@ export function JunctionRoom({
   useEffect(() => {
     let isMounted = true;
     isRealUnmount.current = false;
+    const wasRetry = isRetryingConnectionRef.current;
+    isRetryingConnectionRef.current = false;
 
-    if (joinedJunctionIdRef.current === junctionId || isJoiningRef.current) {
+    if (joinedJunctionIdRef.current === junctionId || isJoiningRef.current || isLeavingRef.current) {
       return;
     }
     const currentJoinNonce = `jn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -3940,11 +4200,18 @@ export function JunctionRoom({
     hasSentUnloadBeacon.current = false;
     isJoiningRef.current = true;
     hasJoinedSuccessfullyRef.current = false;
+    isLiveKitConnectedRef.current = false;
+    if (!wasRetry) {
+      connectStartedAtRef.current = Date.now();
+      setConnectionElapsedMs(0);
+    }
 
     async function loadAndJoinJunction() {
       try {
-        setConnectionStep("allocating");
-        setConnectionProgress(35);
+        clearConnectionTimers();
+        setConnectionError(null);
+        setConnectionStep("auth");
+        setConnectionProgress(15);
         setIsConnectingOverlayOpen(true);
 
         // If a Supabase Auth session exists while UserProvider hasn't hydrated yet (e.g. right after signup),
@@ -3956,6 +4223,7 @@ export function JunctionRoom({
               hasAttemptedAuthRefreshRef.current = true;
               await refreshUser?.();
               if (isMounted) {
+                isRetryingConnectionRef.current = true;
                 setJoinAttempt((c) => c + 1);
               }
               return false;
@@ -4005,12 +4273,19 @@ export function JunctionRoom({
           connectionQuality: "excellent",
         };
 
-        const authHeaders = await getAuthHeaders();
-        try {
-          const { getDeviceFingerprint } = await import("@/lib/device-fingerprint");
-          const dId = await getDeviceFingerprint();
-          if (dId) (authHeaders as Record<string, string>)["x-device-id"] = dId;
-        } catch {}
+        // Run auth header & device fingerprint resolution concurrently
+        const [authHeaders, deviceId] = await Promise.all([
+          getAuthHeaders(),
+          import("@/lib/device-fingerprint")
+            .then((mod) => mod.getDeviceFingerprint())
+            .catch(() => null),
+        ]);
+        if (!isMounted || isLeavingRef.current) return false;
+
+        if (deviceId) {
+          (authHeaders as Record<string, string>)["x-device-id"] = deviceId;
+        }
+
         let replaceGuestIds: string[] = [];
         if (isRegistered && typeof window !== "undefined") {
           try {
@@ -4023,6 +4298,9 @@ export function JunctionRoom({
             }
           } catch {}
         }
+
+        setConnectionStep("allocating");
+        setConnectionProgress(45);
 
         const joinPromise = fetch(`/api/junctions/${junctionId}`, {
           method: "POST",
@@ -4053,9 +4331,10 @@ export function JunctionRoom({
 
         // Fetch seating and voice credentials in parallel without artificial delays!
         const [joinRes, lkRes] = await Promise.all([joinPromise, tokenPromise]);
-        if (!isMounted) return false;
+        if (!isMounted || isLeavingRef.current) return false;
 
         const [joinData, lkData] = await Promise.all([joinRes.json(), lkRes.json()]);
+        if (!isMounted || isLeavingRef.current) return false;
 
         if (!joinRes.ok || !joinData.junction) {
           if (joinData.isLocked) {
@@ -4096,9 +4375,12 @@ export function JunctionRoom({
           return false;
         }
 
+        const isRealLiveKit = lkData.isConfigured !== false;
+        isLiveKitConfiguredRef.current = isRealLiveKit;
+
         // WebRTC Handshake
         setConnectionStep("handshaking");
-        setConnectionProgress(85);
+        setConnectionProgress(75);
 
         const myJoinedParticipant = joinData.junction.participants?.find((p: any) => isLocalParticipant(p));
         if (isRegistered && typeof window !== "undefined") {
@@ -4115,6 +4397,7 @@ export function JunctionRoom({
         }
         // Clear any stale cached arrival timestamps before hydrating from live server state
         joinedAtMapRef.current.clear();
+        lastPollTimeRef.current = Date.now();
 
         setJunction(joinData.junction);
         setParticipants(joinData.junction.participants || []);
@@ -4135,14 +4418,15 @@ export function JunctionRoom({
         });
 
         // Fallback catch-up request over Supabase Realtime if LiveKit takes longer
-        setTimeout(() => {
-          if (isMounted && hasJoinedSuccessfullyRef.current && !hasSyncedChatHistoryRef.current && !isWaitingRoomRef.current) {
+        chatSyncTimerRef.current = setTimeout(() => {
+          chatSyncTimerRef.current = null;
+          if (isMounted && !isLeavingRef.current && hasJoinedSuccessfullyRef.current && !hasSyncedChatHistoryRef.current && !isWaitingRoomRef.current) {
             broadcastRoomUpdate({
               type: "chat_sync_request",
               payload: { requesterIdentity: joinIdentity },
             });
           }
-        }, 550);
+        }, 450);
 
         // Sync local state if participant is mod-muted or has specific role in DB or session
         const myParticipant = joinData.junction.participants?.find((p: any) => isLocalParticipant(p));
@@ -4163,20 +4447,29 @@ export function JunctionRoom({
           sessionStorage.setItem(`junction_role_${junctionId}`, myParticipant.role);
         }
 
-        // Fast fallback timer: if LiveKit connects slower than 650ms or in test mode, ensure overlay closes
-        setTimeout(() => {
-          if (isMounted) {
-            setConnectionStep("connected");
-            setConnectionProgress(100);
-            setTimeout(() => {
-              if (isMounted) setIsConnectingOverlayOpen(false);
-            }, 100);
-          }
-        }, 650);
+        if (!isRealLiveKit) {
+          // Local dev fallback without LiveKit server keys: complete immediately
+          setConnectionElapsedMs(Math.max(0, Date.now() - connectStartedAtRef.current));
+          setConnectionStep("connected");
+          setConnectionProgress(100);
+          overlayCloseTimerRef.current = setTimeout(() => {
+            overlayCloseTimerRef.current = null;
+            if (isMounted && !isLeavingRef.current) setIsConnectingOverlayOpen(false);
+          }, 120);
+        } else {
+          // Real LiveKit mode: wait for genuine ConnectionState.Connected from RoomLifecycleListener.
+          // Enforce a real handshake timeout so stalled WebRTC negotiations retry cleanly instead of hanging.
+          connectTimeoutRef.current = setTimeout(() => {
+            connectTimeoutRef.current = null;
+            if (isMounted && !isLiveKitConnectedRef.current && !isLeavingRef.current && !isWaitingRoomRef.current) {
+              handleLiveKitConnectionFailure("Voice handshake timed out. Retrying...");
+            }
+          }, 10000);
+        }
 
         return true;
       } catch (err: any) {
-        if (isMounted) {
+        if (isMounted && !isLeavingRef.current) {
           setError(err.message);
           setIsConnectingOverlayOpen(false);
         }
@@ -4188,20 +4481,36 @@ export function JunctionRoom({
     }
 
     loadAndJoinJunction();
+    const pendingChatSyncTimers = pendingChatSyncTimersRef.current;
 
     return () => {
+      isMounted = false;
+      isJoiningRef.current = false;
+      clearConnectionTimers();
+
+      if (isRetryingConnectionRef.current) {
+        // Retry in progress: cleanly close the old LiveKit socket without leaving the DB room
+        isLiveKitConnectedRef.current = false;
+        joinedJunctionIdRef.current = null;
+        if (liveKitRoomRef.current) {
+          try {
+            liveKitRoomRef.current.disconnect();
+          } catch { }
+          liveKitRoomRef.current = null;
+        }
+        return;
+      }
+
       const wasJoinedOrJoining =
         hasJoinedSuccessfullyRef.current ||
-        isJoiningRef.current ||
         joinedJunctionIdRef.current === junctionId;
-      isMounted = false;
       isRealUnmount.current = true;
-      isJoiningRef.current = false;
       hasJoinedSuccessfullyRef.current = false;
       joinedJunctionIdRef.current = null;
+      isLiveKitConnectedRef.current = false;
 
-      pendingChatSyncTimersRef.current.forEach((t) => clearTimeout(t));
-      pendingChatSyncTimersRef.current.clear();
+      pendingChatSyncTimers.forEach((t) => clearTimeout(t));
+      pendingChatSyncTimers.clear();
 
       // Emergency hardware & connection release if unmounted without handleLeave
       if (liveKitRoomRef.current) {
@@ -5158,9 +5467,20 @@ export function JunctionRoom({
   };
 
   const handleLeave = async () => {
-    if (isLeaving) return;
+    if (isLeavingRef.current) return;
+    isLeavingRef.current = true;
+    hasJoinedSuccessfullyRef.current = false;
+    joinedJunctionIdRef.current = null;
+    isLiveKitConnectedRef.current = false;
+    isRetryingConnectionRef.current = false;
+    clearConnectionTimers();
+
+    leaveStartedAtRef.current = Date.now();
+    setLeaveElapsedMs(0);
     setIsLeaving(true);
     setExitStep("disconnecting");
+
+    let exitedCleanly = false;
 
     try {
       // Release AUX cord if this departing user held it
@@ -5171,42 +5491,37 @@ export function JunctionRoom({
         });
       }
 
-      // 1. Broadcast departure immediately so peers update UI right away
+      // 1. Broadcast immediate peer-level departure so UI cards vanish instantly
       broadcastRoomUpdate({
         type: "room_participant_left",
         payload: { identity: myIdentity, id: myId },
       });
-      broadcastRoomUpdate({
-        type: "room_participants_updated",
-        payload: { action: "leave", identity: myIdentity, id: myId },
-      });
 
-      // 2. Immediate hardware mic teardown
+      // 2. Immediate hardware mic teardown (stop tracks synchronously so OS mic indicator turns off at once)
+      const room = liveKitRoomRef.current;
       try {
-        if (liveKitRoomRef.current) {
-          const local = liveKitRoomRef.current.localParticipant;
-          if (local) {
+        const local = room?.localParticipant;
+        if (local) {
+          local.setMicrophoneEnabled(false).catch(() => {});
+          local.audioTrackPublications?.forEach((pub: any) => {
             try {
-              await local.setMicrophoneEnabled(false);
-            } catch { }
-            local.audioTrackPublications?.forEach((pub: any) => {
-              try {
-                pub.track?.stop();
-                pub.audioTrack?.stop();
-                local.unpublishTrack(pub.track).catch(() => { });
-              } catch { }
-            });
-          }
+              pub.track?.stop();
+              pub.audioTrack?.stop();
+              local.unpublishTrack(pub.track).catch(() => {});
+            } catch {}
+          });
         }
       } catch (e) {
-        console.warn("LiveKit disconnect notice:", e);
+        console.warn("LiveKit mic teardown notice:", e);
       }
 
       if (mediaStream) {
-        mediaStream.getTracks().forEach((t) => t.stop());
+        try {
+          mediaStream.getTracks().forEach((t) => t.stop());
+        } catch {}
       }
 
-      // 3. Remove all session storage keys
+      // 3. Remove all session storage keys & claim/beacon state
       if (typeof window !== "undefined") {
         sessionStorage.removeItem(`junction_mod_muted_${junctionId}`);
         sessionStorage.removeItem(`junction_role_${junctionId}`);
@@ -5229,46 +5544,66 @@ export function JunctionRoom({
       };
       const leavePayload = JSON.stringify(leavePayloadObj);
 
-      // 4. Await database leave request so the server removes the participant completely
-      let leaveSucceeded = false;
-      try {
-        const leaveRes = await fetch(`/api/junctions/${junctionId}`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: leavePayload,
-        });
-        leaveSucceeded = leaveRes.ok;
-      } catch (e) {
-        console.warn("Failed to complete leave API call:", e);
-      }
+      // 4. Disconnect LiveKit WebRTC & remove DB seat in parallel with a bounded timeout
+      const disconnectLiveKitPromise = (async () => {
+        if (!room) return;
+        try {
+          await Promise.race([
+            (async () => {
+              if (room.state !== ConnectionState.Disconnected) {
+                const disconnectedPromise = new Promise<void>((resolve) => {
+                  liveKitDisconnectResolveRef.current = resolve;
+                });
+                await room.disconnect(true);
+                await Promise.race([
+                  disconnectedPromise,
+                  new Promise<void>((r) => setTimeout(r, 250)),
+                ]);
+              } else {
+                await room.disconnect(true);
+              }
+            })(),
+            new Promise<void>((r) => setTimeout(r, 2500)),
+          ]);
+        } catch {}
+        finally {
+          liveKitDisconnectResolveRef.current = null;
+        }
+      })();
 
-      // Fallback keepalive beacon only if awaited fetch failed
+      const leaveApiPromise = (async (): Promise<boolean> => {
+        const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+        const timeoutId = controller ? setTimeout(() => controller.abort(), 3500) : null;
+        try {
+          const leaveRes = await fetch(`/api/junctions/${junctionId}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: leavePayload,
+            keepalive: true,
+            signal: controller?.signal,
+          });
+          return leaveRes.ok;
+        } catch {
+          return false;
+        } finally {
+          if (timeoutId) clearTimeout(timeoutId);
+        }
+      })();
+
+      const [, leaveApiResult] = await Promise.allSettled([
+        disconnectLiveKitPromise,
+        leaveApiPromise,
+      ]);
+
+      const leaveSucceeded = leaveApiResult.status === "fulfilled" && leaveApiResult.value === true;
       if (!leaveSucceeded) {
         sendLeaveBeacon(junctionId, leavePayloadObj);
       }
 
-      // 5. Cleanly disconnect LiveKit and immediately stop all local microphone tracks
-      if (liveKitRoomRef.current) {
-        try {
-          const local = liveKitRoomRef.current.localParticipant;
-          if (local) {
-            local.audioTrackPublications?.forEach((pub: any) => {
-              try {
-                pub.track?.stop();
-                pub.audioTrack?.stop();
-              } catch { }
-            });
-          }
-          await liveKitRoomRef.current.disconnect();
-        } catch { }
-      }
-      if (mediaStream) {
-        try {
-          mediaStream.getTracks().forEach((t) => t.stop());
-        } catch { }
-      }
+      setLiveKitToken(null);
+      setLiveKitUrl(null);
 
-      // 6. Update cached lobby state in sessionStorage so leaving user disappears from lobby immediately
+      // 5. Update cached lobby state in sessionStorage so leaving user disappears from lobby immediately
       if (typeof window !== "undefined") {
         try {
           const cachedStr = sessionStorage.getItem("yapclub_cached_junctions");
@@ -5296,23 +5631,25 @@ export function JunctionRoom({
         window.dispatchEvent(new CustomEvent("yapclub_junction_left", { detail: { junctionId } }));
       }
 
-      // Clear joined refs so component won't re-join
-      joinedJunctionIdRef.current = null;
-      hasJoinedSuccessfullyRef.current = false;
-
+      setLeaveElapsedMs(Math.max(0, Date.now() - leaveStartedAtRef.current));
       setExitStep("ended");
-      // Brief pause to allow user to see "Disconnected" state
-      await new Promise((r) => setTimeout(r, 200));
+      exitedCleanly = true;
 
-      // 7. Finally trigger navigation / exit
+      // Brief confirmation so user sees accurate "Disconnected" state before unmounting
+      await new Promise((r) => setTimeout(r, 140));
+
+      // 6. Navigate / unmount cleanly
       if (onLeave) {
         onLeave();
       } else {
         router.replace("/junctions");
       }
     } finally {
-      setIsLeaving(false);
-      setIsLeaveModalOpen(false);
+      if (!exitedCleanly) {
+        isLeavingRef.current = false;
+        setIsLeaving(false);
+        setIsLeaveModalOpen(false);
+      }
     }
   };
 
@@ -5863,22 +6200,16 @@ export function JunctionRoom({
         <LiveKitRoom
           token={liveKitToken}
           serverUrl={liveKitUrl}
-          connect={true}
+          connect={!isLeaving}
           audio={!isMuted && !isMutedByMod && !isDeafened}
           video={false}
-          options={{
-            dynacast: true,
-            adaptiveStream: false,
-            publishDefaults: {
-              stopMicTrackOnMute: false,
-              dtx: true,
-              red: true,
-            },
-            audioCaptureDefaults: {
-              noiseSuppression: true,
-              echoCancellation: true,
-              autoGainControl: true,
-            },
+          options={LIVEKIT_ROOM_OPTIONS}
+          connectOptions={LIVEKIT_CONNECT_OPTIONS}
+          onDisconnected={handleLiveKitDisconnected}
+          onError={(err) => {
+            if (!isLiveKitConnectedRef.current && !isLeavingRef.current && !isRealUnmount.current) {
+              handleLiveKitConnectionFailure(err?.message || "Voice connection error. Retrying...");
+            }
           }}
           style={{ display: "none" }}
         >
@@ -5886,7 +6217,9 @@ export function JunctionRoom({
             onRoomInstance={(r) => {
               liveKitRoomRef.current = r;
             }}
+            onSignalConnected={handleLiveKitSignalConnected}
             onConnected={handleLiveKitConnected}
+            onDisconnected={handleLiveKitDisconnected}
           />
           <RoomConnectionOverlay />
           <LiveKitBackgroundAudioGuard
@@ -5933,22 +6266,32 @@ export function JunctionRoom({
         </div>
       )}
 
-      {/* Simple Clean Progress Bar Connecting Screen (Mobile & Desktop) */}
+      {/* Accurate Real-Time Connecting Screen (Mobile & Desktop) */}
       {isConnectingOverlayOpen && (
         <div className="fixed inset-0 h-[100dvh] z-[200] bg-[#0A0B10]/95 backdrop-blur-2xl flex flex-col items-center justify-center p-4 select-none animate-in fade-in duration-200">
           <div className="relative max-w-xs w-full bg-[#12131D]/90 border border-white/10 rounded-3xl p-6 sm:p-7 shadow-2xl text-center flex flex-col items-center">
 
             {/* Top ambient glow */}
-            <div className={`absolute -top-10 inset-x-0 mx-auto w-28 h-28 rounded-full blur-3xl pointer-events-none transition-colors duration-500 ${connectionStep === "connected" ? "bg-emerald-500/25" : "bg-indigo-600/20"
-              }`} />
+            <div className={`absolute -top-10 inset-x-0 mx-auto w-28 h-28 rounded-full blur-3xl pointer-events-none transition-colors duration-500 ${
+              connectionStep === "connected"
+                ? "bg-emerald-500/25"
+                : connectionStep === "error"
+                ? "bg-rose-500/25"
+                : "bg-indigo-600/20"
+            }`} />
 
             {/* Icon */}
-            <div className={`w-14 h-14 rounded-2xl flex items-center justify-center border mb-4 transition-all duration-300 ${connectionStep === "connected"
-              ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-400 shadow-[0_0_25px_rgba(16,185,129,0.3)]"
-              : "bg-indigo-600/15 border-indigo-500/30 text-indigo-400 shadow-[0_0_20px_rgba(99,102,241,0.25)]"
-              }`}>
+            <div className={`w-14 h-14 rounded-2xl flex items-center justify-center border mb-4 transition-all duration-300 ${
+              connectionStep === "connected"
+                ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-400 shadow-[0_0_25px_rgba(16,185,129,0.3)]"
+                : connectionStep === "error"
+                ? "bg-rose-500/15 border-rose-500/40 text-rose-400 shadow-[0_0_25px_rgba(244,63,94,0.25)]"
+                : "bg-indigo-600/15 border-indigo-500/30 text-indigo-400 shadow-[0_0_20px_rgba(99,102,241,0.25)]"
+            }`}>
               {connectionStep === "connected" ? (
                 <Check size={28} className="text-emerald-400 animate-in zoom-in-75 duration-200" strokeWidth={3} />
+              ) : connectionStep === "error" ? (
+                <AlertCircle size={26} className="text-rose-400" />
               ) : (
                 <Radio size={26} className="text-indigo-400 animate-pulse" />
               )}
@@ -5956,35 +6299,79 @@ export function JunctionRoom({
 
             {/* Connecting Title */}
             <h3 className="text-lg font-bold text-white tracking-tight mb-1">
-              {connectionStep === "connected" ? "Connected" : "Connecting..."}
+              {connectionStep === "connected"
+                ? "Connected"
+                : connectionStep === "error"
+                ? "Connection Failed"
+                : "Connecting..."}
             </h3>
 
             <p className="text-xs text-slate-400 font-normal mb-5 truncate max-w-full px-2">
               {junction?.name || "Voice Junction"}
             </p>
 
-            {/* Simple Clean Progress Bar */}
-            <div className="w-full bg-white/10 rounded-full h-2 p-0.5 overflow-hidden mb-3.5">
-              <div
-                className={`h-full rounded-full transition-all duration-300 ease-out ${connectionStep === "connected"
-                  ? "bg-gradient-to-r from-emerald-500 to-teal-400 shadow-[0_0_12px_rgba(16,185,129,0.6)]"
-                  : "bg-gradient-to-r from-indigo-500 to-purple-500 shadow-[0_0_12px_rgba(99,102,241,0.5)]"
-                  }`}
-                style={{ width: `${connectionProgress}%` }}
-              />
-            </div>
+            {connectionStep === "error" ? (
+              <div className="w-full flex flex-col gap-2.5">
+                <p className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/20 rounded-xl px-3 py-2.5 leading-relaxed">
+                  {connectionError || "Could not connect to voice server."}
+                </p>
+                <button
+                  type="button"
+                  onClick={handleManualRetryConnection}
+                  className="w-full py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-xs transition-all cursor-pointer flex items-center justify-center gap-1.5 shadow-lg"
+                >
+                  <RotateCw size={14} />
+                  <span>Retry Connection</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearConnectionTimers();
+                    if (onLeave) {
+                      onLeave();
+                    } else {
+                      router.replace("/junctions");
+                    }
+                  }}
+                  className="w-full py-2 rounded-xl bg-white/5 hover:bg-white/10 text-slate-400 hover:text-white font-medium text-xs transition-colors cursor-pointer"
+                >
+                  Back to Lobby
+                </button>
+              </div>
+            ) : (
+              <>
+                {/* Accurate Progress Bar */}
+                <div className="w-full bg-white/10 rounded-full h-2 p-0.5 overflow-hidden mb-3.5">
+                  <div
+                    className={`h-full rounded-full transition-all duration-200 ease-out ${connectionStep === "connected"
+                      ? "bg-gradient-to-r from-emerald-500 to-teal-400 shadow-[0_0_12px_rgba(16,185,129,0.6)]"
+                      : "bg-gradient-to-r from-indigo-500 to-purple-500 shadow-[0_0_12px_rgba(99,102,241,0.5)]"
+                      }`}
+                    style={{ width: `${connectionProgress}%` }}
+                  />
+                </div>
 
-            {/* Simple Bottom Row */}
-            <div className="flex items-center justify-between w-full text-[11px] font-mono px-1">
-              <span className="flex items-center gap-1.5 text-slate-400">
-                <span className={`w-1.5 h-1.5 rounded-full ${connectionStep === "connected" ? "bg-emerald-400" : "bg-indigo-400 animate-ping"
-                  }`} />
-                <span>{connectionStep === "connected" ? "Secure" : "Connecting..."}</span>
-              </span>
-              <span className={connectionStep === "connected" ? "text-emerald-400 font-bold" : "text-slate-300"}>
-                {connectionProgress}%
-              </span>
-            </div>
+                {/* Real Stage & Live Elapsed Time */}
+                <div className="flex items-center justify-between w-full text-[11px] font-mono px-1 gap-2">
+                  <span className="flex items-center gap-1.5 text-slate-400 truncate">
+                    <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${connectionStep === "connected" ? "bg-emerald-400" : "bg-indigo-400 animate-ping"
+                      }`} />
+                    <span className="truncate">
+                      {connectionStep === "connected"
+                        ? "Voice Ready"
+                        : connectionStep === "handshaking"
+                        ? "Securing audio..."
+                        : connectionStep === "allocating"
+                        ? "Reserving seat..."
+                        : "Verifying session..."}
+                    </span>
+                  </span>
+                  <span className={`shrink-0 ${connectionStep === "connected" ? "text-emerald-400 font-bold" : "text-slate-300"}`}>
+                    {(connectionElapsedMs / 1000).toFixed(1)}s • {connectionProgress}%
+                  </span>
+                </div>
+              </>
+            )}
 
           </div>
         </div>
@@ -5992,10 +6379,10 @@ export function JunctionRoom({
 
       {/* Clean Exit Disconnection Screen (Mobile & Desktop) */}
       {isLeaving && (
-        <div className="fixed inset-0 h-[100dvh] z-[200] bg-[#0A0B10]/95 backdrop-blur-2xl flex flex-col items-center justify-center p-4 select-none animate-in fade-in duration-200">
+        <div className="fixed inset-0 h-[100dvh] z-[200] bg-[#0A0B10]/95 backdrop-blur-2xl flex flex-col items-center justify-center p-4 select-none animate-in fade-in duration-150">
           <div className="relative max-w-xs w-full bg-[#12131D]/90 border border-white/10 rounded-3xl p-6 sm:p-7 shadow-2xl text-center flex flex-col items-center">
 
-            <div className={`w-14 h-14 rounded-2xl flex items-center justify-center border mb-4 transition-all duration-300 ${exitStep === "ended"
+            <div className={`w-14 h-14 rounded-2xl flex items-center justify-center border mb-4 transition-all duration-200 ${exitStep === "ended"
               ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-400 shadow-[0_0_25px_rgba(16,185,129,0.25)] animate-in zoom-in-75 duration-200"
               : "bg-rose-500/15 border border-rose-500/30 text-rose-400 shadow-[0_0_25px_rgba(244,63,94,0.25)]"
               }`}>
@@ -6022,7 +6409,11 @@ export function JunctionRoom({
               }`}>
               <span className={`w-1.5 h-1.5 rounded-full ${exitStep === "ended" ? "bg-emerald-400" : "bg-rose-400 animate-ping"
                 }`} />
-              <span>{exitStep === "ended" ? "100% Safely Ended" : "Disconnecting session..."}</span>
+              <span>
+                {exitStep === "ended"
+                  ? `Safely Ended (${(leaveElapsedMs / 1000).toFixed(1)}s)`
+                  : `Disconnecting... ${(leaveElapsedMs / 1000).toFixed(1)}s`}
+              </span>
             </div>
 
           </div>

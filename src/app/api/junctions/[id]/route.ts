@@ -21,6 +21,7 @@ import {
   getWaitingGuests,
   isIdentityAdmitted,
 } from "@/lib/junctions-store";
+import { isProfileBanned } from "@/lib/profile-constants";
 import { generateRandomNickname } from "@/lib/guest-utils";
 
 export const dynamic = "force-dynamic";
@@ -156,6 +157,12 @@ export async function POST(
       }
 
       if (authUser && userProfile) {
+        if (isProfileBanned(userProfile)) {
+          return NextResponse.json(
+            { error: "Your account has been suspended by YapClub moderation." },
+            { status: 403 }
+          );
+        }
         // Verified registered user: enforce DB identity & user ID
         participant.id = authUser.id;
         participant.identity = userProfile.username || participant.identity;
@@ -200,6 +207,7 @@ export async function POST(
       const result = await addParticipantToJunction(params.id, participant, tabSessionId, {
         replaceGuestIds: verifiedReplaceGuestIds,
         joinNonce,
+        skipSuspensionCheck: Boolean((authUser && userProfile) || participant.isGuest),
       });
       if (!result.success) {
         return NextResponse.json({ error: result.error, isLocked: (result as any).isLocked }, { status: 400 });
@@ -355,8 +363,11 @@ export async function POST(
         joinNonce,
         source,
       });
-      const junction = await getJunctionById(params.id);
-      return NextResponse.json({ junction });
+      if (body.includeJunction === true) {
+        const junction = await getJunctionById(params.id);
+        return NextResponse.json({ junction, success: true });
+      }
+      return NextResponse.json({ ok: true, success: true });
     }
 
     if (action === "moderate") {

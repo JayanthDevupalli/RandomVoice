@@ -697,18 +697,21 @@ export async function syncCount(junctionId: string): Promise<number> {
     updatePayload.moderator_identity = "";
   }
 
-  await supabase
-    .from("junctions")
-    .update(updatePayload)
-    .eq("id", junctionId);
-
   // Invalidate in-memory lobby cache immediately
   invalidateJunctionsCache();
 
-  // Compute total online count and broadcast globally
-  const { count: totalOnline } = await supabase
-    .from("junction_participants")
-    .select("*", { count: "exact", head: true });
+  // Update room count and query total online count concurrently
+  const [, totalCountRes] = await Promise.all([
+    supabase
+      .from("junctions")
+      .update(updatePayload)
+      .eq("id", junctionId),
+    supabase
+      .from("junction_participants")
+      .select("*", { count: "exact", head: true }),
+  ]);
+
+  const totalOnline = totalCountRes.count;
 
   const participantsList = (currentRows || []).map((r) => ({
     id: r.id,
@@ -1153,7 +1156,9 @@ const isUUID = (str: string) =>
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(str);
 
 export async function checkPlatformSuspension(identity?: string, id?: string): Promise<boolean> {
-  const identifiers = Array.from(new Set([identity, id].filter(Boolean))) as string[];
+  const identifiers = Array.from(new Set([identity, id].filter(Boolean))).filter(
+    (val) => !val!.startsWith("guest_") && !val!.startsWith("p_")
+  ) as string[];
   if (identifiers.length === 0) return false;
 
   for (const identifier of identifiers) {
@@ -1186,7 +1191,7 @@ export async function addParticipantToJunction(
   junctionId: string,
   participant: Omit<JunctionParticipant, "joinedAt">,
   tabSessionId?: string,
-  options?: { replaceGuestIds?: string[]; joinNonce?: string }
+  options?: { replaceGuestIds?: string[]; joinNonce?: string; skipSuspensionCheck?: boolean }
 ): Promise<{ success: boolean; error?: string; isLocked?: boolean; junction?: Junction }> {
   const cleanParticipantIdentity = (participant.identity || "").trim().toLowerCase();
   const joinNow = Date.now();
@@ -1201,13 +1206,15 @@ export async function addParticipantToJunction(
     });
   }
 
-  // Check if participant is platform-suspended / banned by YapClub moderation
-  const isSuspended = await checkPlatformSuspension(participant.identity, participant.id);
-  if (isSuspended) {
-    return {
-      success: false,
-      error: "Your account has been suspended by YapClub moderation.",
-    };
+  // Check if participant is platform-suspended / banned by YapClub moderation (skip when already verified)
+  if (!options?.skipSuspensionCheck) {
+    const isSuspended = await checkPlatformSuspension(participant.identity, participant.id);
+    if (isSuspended) {
+      return {
+        success: false,
+        error: "Your account has been suspended by YapClub moderation.",
+      };
+    }
   }
 
   // If upgrading from a guest_ session to a registered account, clean up prior guest rows atomically first
@@ -1351,15 +1358,10 @@ export async function addParticipantToJunction(
     connection_quality: participant.connectionQuality || "excellent",
   };
 
-  // Execute database writes concurrently: upsert participant, remove duplicate records from other rooms
-  let [upsertRes] = await Promise.all([
-    supabase.from("junction_participants").upsert(upsertRow, { onConflict: "junction_id,identity" }),
-    supabase
-      .from("junction_participants")
-      .delete()
-      .eq("identity", participant.identity)
-      .neq("junction_id", junctionId),
-  ]);
+  // Upsert participant atomically (previous rooms were already cleaned up above)
+  let upsertRes = await supabase
+    .from("junction_participants")
+    .upsert(upsertRow, { onConflict: "junction_id,identity" });
 
   if (
     upsertRes.error &&
