@@ -102,6 +102,24 @@ export type ModerationActionType =
   | 'demote_mod' 
   | 'end_junction';
 
+export type UserActivityStatus =
+  | 'online'
+  | 'in_room'
+  | 'in_chat'
+  | 'in_call'
+  | 'browsing'
+  | 'profile'
+  | 'admin'
+  | 'offline';
+
+export interface UserPresenceInfo {
+  userId: string;
+  activity: Exclude<UserActivityStatus, 'offline'>;
+  junctionId?: string | null;
+  junctionName?: string | null;
+  onlineAt: number;
+}
+
 export interface UserReportRecord {
   id: string;
   reporterIdentity: string;
@@ -117,5 +135,82 @@ export interface UserReportRecord {
   reason: string;
   timestamp: number;
   createdAt?: string;
+  updatedAt?: number;
   status: 'pending' | 'resolved' | 'dismissed';
+}
+
+export type LinkConfidenceTier = 'high' | 'medium' | 'low';
+
+export interface IdentityLinkSignal {
+  key: 'device_token' | 'device_hash' | 'hw_hash' | 'ip_hash' | 'subnet_hash' | 'ua_family' | 'time_close' | 'same_room';
+  label: string;
+}
+
+export interface LinkedRegisteredMatch {
+  userId: string;
+  username: string;
+  displayName: string;
+  avatar: string;
+  role: UserRole;
+  isBanned: boolean;
+  confidence: LinkConfidenceTier;
+  score: number;
+  signals: IdentityLinkSignal[];
+  timeDeltaMs: number | null;
+  lastSeenAt: string | null;
+  userUaFamily?: string | null;
+  sameRoomEver: boolean;
+  sameRoomNow: boolean;
+}
+
+export interface GuestIdentityLinkRecord {
+  guestId: string;
+  displayName: string;
+  uaFamily: string | null;
+  deviceCount: number;
+  ipCount: number;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  seenCount: number;
+  inRoomNow: boolean;
+  currentRoomId: string | null;
+  currentRoomName: string | null;
+  currentRoomIsLocked: boolean;
+  topConfidence: LinkConfidenceTier | 'none';
+  topScore: number;
+  isLinkedToBanned: boolean;
+  hasSameRoomConflict: boolean;
+  linkedUsers: LinkedRegisteredMatch[];
+}
+
+export interface RegisteredAltPair {
+  pairKey: string;
+  confidence: LinkConfidenceTier;
+  score: number;
+  signals: IdentityLinkSignal[];
+  timeDeltaMs: number | null;
+  userA: {
+    id: string;
+    username: string;
+    displayName: string;
+    avatar: string;
+    role: UserRole;
+    isBanned: boolean;
+    lastSeenAt: string | null;
+  };
+  userB: {
+    id: string;
+    username: string;
+    displayName: string;
+    avatar: string;
+    role: UserRole;
+    isBanned: boolean;
+    lastSeenAt: string | null;
+  };
+}
+
+export interface UserLinkedSummary {
+  linkedGuestCount: number;
+  highGuestCount: number;
+  linkedAltCount: number;
 }

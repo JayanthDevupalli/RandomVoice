@@ -392,9 +392,11 @@ export function DMVoiceCallOverlay() {
             headers["Authorization"] = `Bearer ${session.access_token}`;
           }
           try {
-            const { getDeviceFingerprint } = await import("@/lib/device-fingerprint");
-            const dId = await getDeviceFingerprint();
-            if (dId) headers["x-device-id"] = dId;
+            const { getDeviceSignals } = await import("@/lib/device-fingerprint");
+            const sig = await getDeviceSignals();
+            if (sig.deviceHash) headers["x-device-id"] = sig.deviceHash;
+            if (sig.deviceToken) headers["x-device-token"] = sig.deviceToken;
+            if (sig.hwHash) headers["x-hw-hash"] = sig.hwHash;
           } catch {}
           const res = await fetch(
             `/api/token?room=${encodeURIComponent(roomName)}&username=${encodeURIComponent(

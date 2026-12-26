@@ -2282,10 +2282,15 @@ export function getGlobalReports(): UserReportRecord[] {
   return [...globalReportsLog];
 }
 
-export function updateGlobalReportStatus(reportId: string, status: 'pending' | 'resolved' | 'dismissed'): boolean {
+export function updateGlobalReportStatus(
+  reportId: string,
+  status: 'pending' | 'resolved' | 'dismissed',
+  updatedAt: number = Date.now()
+): boolean {
   const item = globalReportsLog.find((r) => r.id === reportId);
   if (item) {
     item.status = status;
+    item.updatedAt = updatedAt;
     return true;
   }
   return false;
@@ -2378,7 +2383,8 @@ export async function reportParticipant(
 
   // Persist to Super Admin platform_reports in social_links
   try {
-    const { data: adminProf } = await supabase
+    let adminProf: any = null;
+    const primaryRes = await supabase
       .from("profiles")
       .select("id, social_links")
       .or("role.eq.super_admin,username.ilike.jayanthadmin")
@@ -2386,12 +2392,25 @@ export async function reportParticipant(
       .limit(1)
       .maybeSingle();
 
+    if (!primaryRes.error && primaryRes.data) {
+      adminProf = primaryRes.data;
+    } else {
+      const fallbackRes = await supabase
+        .from("profiles")
+        .select("id, social_links")
+        .ilike("username", "jayanthadmin")
+        .order("created_at", { ascending: true })
+        .limit(1)
+        .maybeSingle();
+      adminProf = fallbackRes.data || null;
+    }
+
     if (adminProf) {
-      const links = adminProf.social_links || {};
+      const links = (adminProf.social_links && typeof adminProf.social_links === "object") ? adminProf.social_links : {};
       const existing = Array.isArray(links.platform_reports) ? links.platform_reports : [];
-      // Keep up to 100 recent reports
-      const updated = [reportRecord, ...existing.filter((r: any) => r.id !== reportRecord.id)].slice(0, 100);
-      await supabase
+      // Keep up to 100 recent reports, preserving deleted_report_ids & report_status_overrides
+      const updated = [reportRecord, ...existing.filter((r: any) => r?.id !== reportRecord.id)].slice(0, 100);
+      const { error: adminSaveErr } = await supabase
         .from("profiles")
         .update({
           social_links: {
@@ -2401,6 +2420,9 @@ export async function reportParticipant(
           },
         })
         .eq("id", adminProf.id);
+      if (adminSaveErr) {
+        console.warn("Failed to save report to admin profile:", adminSaveErr);
+      }
     }
   } catch (err) {
     console.warn("Failed to persist report to admin profile:", err);
@@ -2416,19 +2438,22 @@ export async function reportParticipant(
       : supabase.from("profiles").select("id, social_links").ilike("username", target.identity).maybeSingle());
 
     if (targetProf) {
-      const links = targetProf.social_links || {};
+      const links = (targetProf.social_links && typeof targetProf.social_links === "object") ? targetProf.social_links : {};
       const profileReports = Array.isArray(links.reports) ? links.reports : [];
-      profileReports.unshift(reportRecord);
-      await supabase
+      const nextReports = [reportRecord, ...profileReports.filter((r: any) => r?.id !== reportRecord.id)].slice(0, 50);
+      const { error: targetSaveErr } = await supabase
         .from("profiles")
         .update({
           social_links: {
             ...links,
-            reports: profileReports.slice(0, 50),
+            reports: nextReports,
             last_reported_at: Date.now(),
           },
         })
         .eq("id", targetProf.id);
+      if (targetSaveErr) {
+        console.warn("Failed to save report to target profile:", targetSaveErr);
+      }
     }
   } catch (err) {
     console.warn("Failed to persist report to target profile:", err);

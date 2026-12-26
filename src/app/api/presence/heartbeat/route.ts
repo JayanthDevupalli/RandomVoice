@@ -19,6 +19,14 @@ export async function POST(request: NextRequest) {
       (typeof body.deviceHash === "string" && body.deviceHash.trim()) ||
       request.headers.get("x-device-id")?.trim() ||
       null;
+    const deviceToken =
+      (typeof body.deviceToken === "string" && body.deviceToken.trim()) ||
+      request.headers.get("x-device-token")?.trim() ||
+      null;
+    const hwHash =
+      (typeof body.hwHash === "string" && body.hwHash.trim()) ||
+      request.headers.get("x-hw-hash")?.trim() ||
+      null;
 
     let verifiedUserId: string | null = null;
     let isRegistered = Boolean(body.isRegistered);
@@ -42,15 +50,25 @@ export async function POST(request: NextRequest) {
     const displayName = typeof body.displayName === "string" ? body.displayName.slice(0, 64) : null;
     const currentJunctionId =
       typeof body.currentJunctionId === "string" ? body.currentJunctionId.slice(0, 128) : null;
+    const VALID_ACTIVITIES = new Set(["online", "in_room", "in_chat", "in_call", "browsing", "profile", "admin"]);
+    const activity =
+      typeof body.activity === "string" && VALID_ACTIVITIES.has(body.activity)
+        ? body.activity
+        : currentJunctionId
+        ? "in_room"
+        : "online";
 
     await recordDeviceSession({
       deviceHash,
+      deviceToken,
+      hwHash,
       ip,
       userId,
       guestId,
       displayName,
       userAgent: request.headers.get("user-agent"),
       currentJunctionId,
+      activity,
     });
 
     const banCheck = await checkBanEvasion({

@@ -4274,16 +4274,22 @@ export function JunctionRoom({
         };
 
         // Run auth header & device fingerprint resolution concurrently
-        const [authHeaders, deviceId] = await Promise.all([
+        const [authHeaders, deviceSignals] = await Promise.all([
           getAuthHeaders(),
           import("@/lib/device-fingerprint")
-            .then((mod) => mod.getDeviceFingerprint())
+            .then((mod) => mod.getDeviceSignals())
             .catch(() => null),
         ]);
         if (!isMounted || isLeavingRef.current) return false;
 
-        if (deviceId) {
-          (authHeaders as Record<string, string>)["x-device-id"] = deviceId;
+        if (deviceSignals?.deviceHash) {
+          (authHeaders as Record<string, string>)["x-device-id"] = deviceSignals.deviceHash;
+        }
+        if (deviceSignals?.deviceToken) {
+          (authHeaders as Record<string, string>)["x-device-token"] = deviceSignals.deviceToken;
+        }
+        if (deviceSignals?.hwHash) {
+          (authHeaders as Record<string, string>)["x-hw-hash"] = deviceSignals.hwHash;
         }
 
         let replaceGuestIds: string[] = [];

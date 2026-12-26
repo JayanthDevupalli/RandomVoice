@@ -74,6 +74,13 @@ export function DMVoiceCallProvider({ children }: { children: React.ReactNode })
 
   useEffect(() => {
     callStateRef.current = callState;
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("yapclub_activity_signal", {
+          detail: { isInCall: callState !== "idle" },
+        })
+      );
+    }
   }, [callState]);
 
   // Handle call duration timer

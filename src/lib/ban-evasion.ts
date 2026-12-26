@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import { supabaseAdmin } from "@/lib/supabase-admin";
+import { recordIdentityLink } from "@/lib/identity-linking";
 
 const HASH_SALT =
   process.env.BAN_HASH_SECRET ||
@@ -102,33 +103,45 @@ export async function checkBanEvasion(params: {
   }
 }
 
+// In-memory throttle to avoid rewriting profiles.social_links unnecessarily on every heartbeat
+// (reduces concurrent JSONB read-modify-write races with report_status_overrides / platform_reports)
+const lastSocialPresenceWrite = new Map<string, { sig: string; at: number }>();
+
 /**
  * Records/updates a user or guest heartbeat in `device_sessions` and `profiles`.
  */
 export async function recordDeviceSession(params: {
   deviceHash?: string | null;
+  deviceToken?: string | null;
+  hwHash?: string | null;
   ip?: string | null;
   userId?: string | null;
   guestId?: string | null;
   displayName?: string | null;
   userAgent?: string | null;
   currentJunctionId?: string | null;
+  activity?: string | null;
 }) {
   const {
     deviceHash,
+    deviceToken,
+    hwHash,
     ip,
     userId,
     guestId,
     displayName,
     userAgent,
     currentJunctionId,
+    activity,
   } = params;
 
-  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
   const ipH = ip ? hashIp(ip) : "";
   const subH = ip ? hashSubnet(ip) : "";
+  const resolvedActivity = activity || (currentJunctionId ? "in_room" : "online");
 
-  // 1. Update registered user's last_seen_at & social_links fallback
+  // 1. Update registered user's last_seen_at & current_junction_id (and social_links fallback safely)
   if (userId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(userId)) {
     try {
       const { error } = await supabaseAdmin
@@ -139,26 +152,37 @@ export async function recordDeviceSession(params: {
         })
         .eq("id", userId);
 
-      if (error) {
-        // Fallback if native columns aren't migrated yet
-        const { data: prof } = await supabaseAdmin
-          .from("profiles")
-          .select("social_links")
-          .eq("id", userId)
-          .maybeSingle();
-        const links = (prof?.social_links && typeof prof.social_links === "object") ? prof.social_links : {};
-        await supabaseAdmin
-          .from("profiles")
-          .update({
-            social_links: {
-              ...links,
-              last_seen_at: nowIso,
-              current_junction_id: currentJunctionId || null,
-              ...(deviceHash ? { last_device_hash: deviceHash } : {}),
-              ...(ipH ? { last_ip_hash: ipH } : {}),
-            },
-          })
-          .eq("id", userId);
+      const sig = `${resolvedActivity}|${currentJunctionId || ""}`;
+      const prev = lastSocialPresenceWrite.get(userId);
+      const activityChanged = !prev || prev.sig !== sig;
+
+      // Only touch social_links when native columns are missing OR when activity actually changed.
+      // This avoids clobbering report_status_overrides / platform_reports on concurrent heartbeat ticks.
+      if (error || activityChanged) {
+        const shouldWriteFallback = error ? (!prev || activityChanged || nowMs - prev.at >= 45_000) : activityChanged;
+        if (shouldWriteFallback) {
+          const { data: prof } = await supabaseAdmin
+            .from("profiles")
+            .select("social_links")
+            .eq("id", userId)
+            .maybeSingle();
+          const links = (prof?.social_links && typeof prof.social_links === "object") ? prof.social_links : {};
+          const nextLinks: Record<string, any> = {
+            ...links,
+            last_activity: resolvedActivity,
+            last_activity_at: nowIso,
+            ...(error ? { last_seen_at: nowIso, current_junction_id: currentJunctionId || null } : {}),
+            ...(deviceHash ? { last_device_hash: deviceHash } : {}),
+            ...(ipH ? { last_ip_hash: ipH } : {}),
+          };
+          const { error: fallbackErr } = await supabaseAdmin
+            .from("profiles")
+            .update({ social_links: nextLinks })
+            .eq("id", userId);
+          if (!fallbackErr) {
+            lastSocialPresenceWrite.set(userId, { sig, at: nowMs });
+          }
+        }
       }
     } catch {}
   }
@@ -182,6 +206,20 @@ export async function recordDeviceSession(params: {
       );
     } catch {}
   }
+
+  // 3. Record non-destructive identity history for Guest <-> Registered correlation
+  recordIdentityLink({
+    deviceHash,
+    deviceToken,
+    hwHash,
+    ipHash: ipH || null,
+    subnetHash: subH || null,
+    userId,
+    guestId,
+    displayName,
+    userAgent,
+    currentJunctionId,
+  }).catch(() => {});
 }
 
 /**

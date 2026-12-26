@@ -35,11 +35,26 @@ import {
   Flag,
   Filter,
   SlidersHorizontal,
+  MessageCircle,
+  Phone,
+  Compass,
+  User as UserIcon,
+  Mic,
+  MicOff,
+  Link2,
 } from "lucide-react";
 import Link from "next/link";
 import { useMaintenanceMode } from "@/hooks/useMaintenanceMode";
 import { useGlobalPresence } from "@/components/providers/GlobalPresenceProvider";
-import { UserReportRecord } from "@/lib/types";
+import {
+  UserReportRecord,
+  UserActivityStatus,
+  GuestIdentityLinkRecord,
+  RegisteredAltPair,
+  UserLinkedSummary,
+} from "@/lib/types";
+import { GuestsLinksTab, IdentityLinksStats } from "@/components/admin/GuestsLinksTab";
+import { AdminSelect } from "@/components/admin/AdminSelect";
 
 interface AdminUserRecord {
   id: string;
@@ -54,6 +69,8 @@ interface AdminUserRecord {
   created_at?: string;
   last_seen_at?: string | null;
   current_junction_id?: string | null;
+  last_activity?: Exclude<UserActivityStatus, "offline"> | null;
+  last_activity_at?: string | null;
   device_count?: number;
   linked_banned_alt?: boolean;
 }
@@ -70,14 +87,30 @@ interface AdminRoomRecord {
   currentCount: number;
   maxParticipants: number;
   participants: Array<{
+    id?: string;
     identity: string;
+    username?: string;
     name: string;
     avatar: string;
     role: string;
+    isMuted?: boolean;
+    isSpeaking?: boolean;
     reportedBy?: string[];
   }>;
   createdAt: number;
   bannedIdentities?: string[];
+}
+
+interface ResolvedUserPresence {
+  status: UserActivityStatus;
+  label: string;
+  shortLabel: string;
+  roomId?: string | null;
+  roomName?: string | null;
+  isLockedRoom?: boolean;
+  isSpeaking?: boolean;
+  isMuted?: boolean;
+  source: "room" | "realtime" | "heartbeat" | "offline";
 }
 
 export default function AdminPortalPage() {
@@ -89,10 +122,28 @@ export default function AdminPortalPage() {
     setMounted(true);
   }, []);
 
-  const [activeTab, setActiveTab] = useState<"users" | "rooms" | "desk" | "stats">("users");
+  const [activeTab, setActiveTab] = useState<"users" | "rooms" | "desk" | "links" | "stats">("users");
   const [users, setUsers] = useState<AdminUserRecord[]>([]);
   const [rooms, setRooms] = useState<AdminRoomRecord[]>([]);
   const [reports, setReports] = useState<UserReportRecord[]>([]);
+  const [guestLinks, setGuestLinks] = useState<GuestIdentityLinkRecord[]>([]);
+  const [registeredAlts, setRegisteredAlts] = useState<RegisteredAltPair[]>([]);
+  const [userLinkSummaries, setUserLinkSummaries] = useState<Record<string, UserLinkedSummary>>({});
+  const [linkStats, setLinkStats] = useState<IdentityLinksStats>({
+    totalGuests: 0,
+    inRoomGuests: 0,
+    highMatches: 0,
+    mediumMatches: 0,
+    lowMatches: 0,
+    unlinkedGuests: 0,
+    altPairs: 0,
+    sameRoomConflicts: 0,
+  });
+  const [linksMigrationRequired, setLinksMigrationRequired] = useState(false);
+  const [linksWindow, setLinksWindow] = useState<"24h" | "7d" | "30d">("7d");
+  const [linksFilter, setLinksFilter] = useState<"all" | "in_room" | "high" | "medium" | "low" | "unlinked" | "alts">("all");
+  const [linksSearch, setLinksSearch] = useState("");
+  const [isLoadingLinks, setIsLoadingLinks] = useState(false);
   const [isLoadingData, setIsLoadingData] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [toastMessage, setToastMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
@@ -100,8 +151,11 @@ export default function AdminPortalPage() {
   // Filters
   const [userSearch, setUserSearch] = useState("");
   const [roleFilter, setRoleFilter] = useState<"all" | UserRole>("all");
-  const [statusFilter, setStatusFilter] = useState<"all" | "active" | "online" | "offline" | "suspended">("all");
-  const { onlineUserIds } = useGlobalPresence();
+  const [statusFilter, setStatusFilter] = useState<
+    "all" | "online" | "in_room" | "in_chat" | "in_call" | "offline" | "active" | "suspended"
+  >("all");
+  const [userSort, setUserSort] = useState<"live" | "newest" | "name">("live");
+  const { onlineUserIds, onlineUserPresence } = useGlobalPresence();
   const [blockDeviceAndIp, setBlockDeviceAndIp] = useState(true);
   const [roomFilter, setRoomFilter] = useState<"all" | "active" | "locked" | "public">("all");
   const [roomSearch, setRoomSearch] = useState("");
@@ -119,6 +173,7 @@ export default function AdminPortalPage() {
     targetName: string;
     newRole?: UserRole;
     newBanState?: boolean;
+    linkedReportId?: string;
   } | null>(null);
   const [isSubmittingAction, setIsSubmittingAction] = useState(false);
   const [banReasonInput, setBanReasonInput] = useState("Violation of community guidelines");
@@ -221,6 +276,31 @@ export default function AdminPortalPage() {
     };
   };
 
+  const fetchIdentityLinks = async (windowOverride?: "24h" | "7d" | "30d") => {
+    if (!isMainAdmin) return;
+    setIsLoadingLinks(true);
+    try {
+      const headers = await getAuthHeaders();
+      const targetWindow = windowOverride || linksWindow;
+      const res = await fetch(`/api/admin/identity-links?window=${targetWindow}`, {
+        headers,
+        cache: "no-store",
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setGuestLinks(data.guests || []);
+        setRegisteredAlts(data.registeredAlts || []);
+        setUserLinkSummaries(data.userSummaries || {});
+        if (data.stats) setLinkStats(data.stats);
+        setLinksMigrationRequired(Boolean(data.migrationRequired));
+      }
+    } catch (e) {
+      console.error("Failed to load identity links:", e);
+    } finally {
+      setIsLoadingLinks(false);
+    }
+  };
+
   const fetchData = async () => {
     setIsRefreshing(true);
     try {
@@ -245,6 +325,9 @@ export default function AdminPortalPage() {
       if (reportsRes.ok) {
         const repData = await reportsRes.json();
         setReports(repData.reports || []);
+      }
+      if (isMainAdmin) {
+        fetchIdentityLinks();
       }
     } catch (e) {
       console.error("Failed to load admin data:", e);
@@ -358,7 +441,11 @@ export default function AdminPortalPage() {
         );
       }
 
+      const linkedReportId = pendingAction?.linkedReportId;
       setPendingAction(null);
+      if (confirmedBanned && linkedReportId) {
+        await handleUpdateReportStatus(linkedReportId, "resolved");
+      }
       showToast(
         "success",
         data.message || (confirmedBanned ? "User account suspended" : "User suspension lifted")
@@ -688,7 +775,7 @@ export default function AdminPortalPage() {
     }
   };
 
-  // Moderation Desk: Report Actions
+  // Moderation Desk: Report Actions (verify DB persistence from server response)
   const handleUpdateReportStatus = async (reportId: string, status: "pending" | "resolved" | "dismissed") => {
     try {
       setIsActioningReport(reportId);
@@ -696,13 +783,23 @@ export default function AdminPortalPage() {
       const res = await fetch("/api/admin/reports", {
         method: "PATCH",
         headers,
+        cache: "no-store",
         body: JSON.stringify({ reportId, status }),
       });
-      if (!res.ok) throw new Error("Failed to update report status");
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || "Failed to update report status");
+      }
+      const confirmedStatus: "pending" | "resolved" | "dismissed" = data.status || status;
+      const confirmedUpdatedAt: number = typeof data.updatedAt === "number" ? data.updatedAt : Date.now();
       setReports((prev) =>
-        prev.map((r) => (r.id === reportId ? { ...r, status } : r))
+        prev.map((r) =>
+          r.id === reportId
+            ? { ...r, status: confirmedStatus, updatedAt: confirmedUpdatedAt }
+            : r
+        )
       );
-      showToast("success", `Report marked as ${status}`);
+      showToast("success", `Report marked as ${confirmedStatus}`);
     } catch (err: any) {
       showToast("error", err.message || "Failed to update report");
     } finally {
@@ -717,10 +814,14 @@ export default function AdminPortalPage() {
       const res = await fetch(`/api/admin/reports?reportId=${encodeURIComponent(reportId)}`, {
         method: "DELETE",
         headers,
+        cache: "no-store",
       });
-      if (!res.ok) throw new Error("Failed to delete report");
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || "Failed to delete report");
+      }
       setReports((prev) => prev.filter((r) => r.id !== reportId));
-      showToast("success", "Report removed from desk");
+      showToast("success", "Report permanently removed from desk");
     } catch (err: any) {
       showToast("error", err.message || "Failed to delete report");
     } finally {
@@ -747,6 +848,14 @@ export default function AdminPortalPage() {
     });
   }, [reports, reportFilter, deskSearch]);
 
+  const guestLinkByGuestId = useMemo(() => {
+    const map = new Map<string, GuestIdentityLinkRecord>();
+    guestLinks.forEach((g) => {
+      map.set(g.guestId.toLowerCase(), g);
+    });
+    return map;
+  }, [guestLinks]);
+
   const totalDeskCount = platformBannedUsers.length + groupedRoomBans.length + reports.filter((r) => r.status === "pending").length;
 
   // User Filter Live Counts
@@ -760,13 +869,280 @@ export default function AdminPortalPage() {
     };
   }, [users]);
 
-  const isUserActiveNow = (u: AdminUserRecord) => {
-    if (onlineUserIds.has(u.id)) return true;
+  // Lookup maps for live room metadata and active participants
+  const roomById = useMemo(() => {
+    const map = new Map<string, AdminRoomRecord>();
+    rooms.forEach((r) => map.set(r.id, r));
+    return map;
+  }, [rooms]);
+
+  const activeParticipantRoomMap = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        roomId: string;
+        roomName: string;
+        isLocked: boolean;
+        isSpeaking?: boolean;
+        isMuted?: boolean;
+      }
+    >();
+    rooms.forEach((r) => {
+      (r.participants || []).forEach((p) => {
+        const entry = {
+          roomId: r.id,
+          roomName: r.name,
+          isLocked: Boolean(r.isLocked),
+          isSpeaking: Boolean(p.isSpeaking),
+          isMuted: Boolean(p.isMuted),
+        };
+        if (p.id) map.set(p.id.toLowerCase(), entry);
+        if (p.identity) map.set(p.identity.toLowerCase(), entry);
+        if (p.username) map.set(p.username.toLowerCase(), entry);
+      });
+    });
+    return map;
+  }, [rooms]);
+
+  const getActivityLabels = (
+    status: UserActivityStatus,
+    roomName?: string | null
+  ): { label: string; shortLabel: string } => {
+    switch (status) {
+      case "in_call":
+        return { label: "Online • In Call", shortLabel: "In Call" };
+      case "in_room":
+        return {
+          label: roomName ? `Online • In Room: ${roomName}` : "Online • In Room",
+          shortLabel: "In Room",
+        };
+      case "in_chat":
+        return { label: "Online • In Chat", shortLabel: "In Chat" };
+      case "browsing":
+        return { label: "Online • Lobby", shortLabel: "Lobby" };
+      case "profile":
+        return { label: "Online • Profile", shortLabel: "Profile" };
+      case "admin":
+        return { label: "Online • Admin", shortLabel: "Admin" };
+      case "online":
+        return { label: "Online", shortLabel: "Online" };
+      default:
+        return { label: "Offline", shortLabel: "Offline" };
+    }
+  };
+
+  const getUserLivePresence = (u: AdminUserRecord): ResolvedUserPresence => {
+    // 1. Authoritative check: user is currently connected inside a live voice room
+    const roomHit =
+      activeParticipantRoomMap.get((u.id || "").toLowerCase()) ||
+      activeParticipantRoomMap.get((u.username || "").toLowerCase());
+    if (roomHit) {
+      const labels = getActivityLabels("in_room", roomHit.roomName);
+      return {
+        status: "in_room",
+        ...labels,
+        roomId: roomHit.roomId,
+        roomName: roomHit.roomName,
+        isLockedRoom: roomHit.isLocked,
+        isSpeaking: roomHit.isSpeaking,
+        isMuted: roomHit.isMuted,
+        source: "room",
+      };
+    }
+
+    // 2. Real-time Supabase Presence (0ms live tracking across app)
+    const rt = onlineUserPresence.get(u.id);
+    if (rt || onlineUserIds.has(u.id)) {
+      const act: Exclude<UserActivityStatus, "offline"> = rt?.activity || "online";
+      const rId = rt?.junctionId || (act === "in_room" ? u.current_junction_id : null);
+      const rName =
+        rt?.junctionName || (rId ? roomById.get(rId)?.name || null : null);
+      const labels = getActivityLabels(act, rName);
+      return {
+        status: act,
+        ...labels,
+        roomId: rId,
+        roomName: rName,
+        isLockedRoom: rId ? Boolean(roomById.get(rId)?.isLocked) : false,
+        source: "realtime",
+      };
+    }
+
+    // 3. Persistent heartbeat fallback (covers users with Show Online toggled off)
     if (u.last_seen_at) {
       const diff = Date.now() - new Date(u.last_seen_at).getTime();
-      if (diff >= 0 && diff < 2 * 60 * 1000) return true;
+      if (diff >= 0 && diff < 2 * 60 * 1000) {
+        const hbAct: Exclude<UserActivityStatus, "offline"> =
+          u.last_activity || (u.current_junction_id ? "in_room" : "online");
+        const rId = hbAct === "in_room" ? u.current_junction_id : null;
+        const rName = rId ? roomById.get(rId)?.name || null : null;
+        const labels = getActivityLabels(hbAct, rName);
+        return {
+          status: hbAct,
+          ...labels,
+          roomId: rId,
+          roomName: rName,
+          isLockedRoom: rId ? Boolean(roomById.get(rId)?.isLocked) : false,
+          source: "heartbeat",
+        };
+      }
     }
-    return false;
+
+    // 4. Offline
+    return {
+      status: "offline",
+      label: "Offline",
+      shortLabel: "Offline",
+      source: "offline",
+    };
+  };
+
+  const isUserActiveNow = (u: AdminUserRecord) => {
+    return getUserLivePresence(u).status !== "offline";
+  };
+
+  const getPresenceDotClass = (u: AdminUserRecord) => {
+    const s = getUserLivePresence(u).status;
+    switch (s) {
+      case "in_room":
+        return "bg-violet-400";
+      case "in_call":
+        return "bg-amber-400";
+      case "in_chat":
+        return "bg-sky-400";
+      case "browsing":
+        return "bg-teal-400";
+      case "profile":
+        return "bg-cyan-400";
+      case "admin":
+        return "bg-indigo-400";
+      case "online":
+        return "bg-emerald-400";
+      default:
+        return "bg-slate-600";
+    }
+  };
+
+  const renderPresenceBadge = (u: AdminUserRecord, compact = false) => {
+    const p = getUserLivePresence(u);
+
+    if (p.status === "offline") {
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/[0.04] border border-white/[0.07] text-[10px] font-medium text-slate-400">
+          <span className="w-1.5 h-1.5 rounded-full bg-slate-500 shrink-0" />
+          <span>Offline • {formatLastSeen(u.last_seen_at)}</span>
+        </span>
+      );
+    }
+
+    if (p.status === "in_room") {
+      const inner = (
+        <>
+          <span className="w-1.5 h-1.5 rounded-full bg-violet-400 animate-pulse shrink-0" />
+          <Radio size={10} className="text-violet-300 shrink-0" />
+          <span className="truncate max-w-[160px]">
+            {compact ? "Online • In Room" : p.roomName ? `Online • ${p.roomName}` : "Online • In Room"}
+          </span>
+          {p.isLockedRoom && <Lock size={9} className="text-amber-300 shrink-0" />}
+          {p.source === "room" &&
+            (p.isMuted ? (
+              <MicOff size={9} className="text-rose-300 shrink-0" />
+            ) : p.isSpeaking ? (
+              <Mic size={9} className="text-emerald-300 shrink-0" />
+            ) : null)}
+        </>
+      );
+      const cls =
+        "inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-violet-500/15 border border-violet-500/35 text-[10px] font-semibold text-violet-200 hover:bg-violet-500/25 transition-colors";
+      if (p.roomId) {
+        return (
+          <Link
+            href={`/junction/${p.roomId}`}
+            className={cls}
+            title={p.roomName ? `In voice room: ${p.roomName}` : "In a voice room"}
+          >
+            {inner}
+          </Link>
+        );
+      }
+      return (
+        <span className={cls} title={p.label}>
+          {inner}
+        </span>
+      );
+    }
+
+    if (p.status === "in_call") {
+      return (
+        <span
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/35 text-[10px] font-semibold text-amber-200"
+          title="Currently on a DM voice call"
+        >
+          <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse shrink-0" />
+          <Phone size={10} className="text-amber-300 shrink-0" />
+          <span>Online • In Call</span>
+        </span>
+      );
+    }
+
+    if (p.status === "in_chat") {
+      return (
+        <span
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-500/15 border border-sky-500/35 text-[10px] font-semibold text-sky-200"
+          title="Active in Direct Messages / Group Chat"
+        >
+          <span className="w-1.5 h-1.5 rounded-full bg-sky-400 animate-pulse shrink-0" />
+          <MessageCircle size={10} className="text-sky-300 shrink-0" />
+          <span>Online • In Chat</span>
+        </span>
+      );
+    }
+
+    if (p.status === "browsing") {
+      return (
+        <span
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-teal-500/15 border border-teal-500/30 text-[10px] font-semibold text-teal-200"
+          title="Browsing voice rooms lobby"
+        >
+          <span className="w-1.5 h-1.5 rounded-full bg-teal-400 animate-pulse shrink-0" />
+          <Compass size={10} className="text-teal-300 shrink-0" />
+          <span>Online • Lobby</span>
+        </span>
+      );
+    }
+
+    if (p.status === "profile") {
+      return (
+        <span
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-500/30 text-[10px] font-semibold text-cyan-200"
+          title="Viewing a member profile"
+        >
+          <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse shrink-0" />
+          <UserIcon size={10} className="text-cyan-300 shrink-0" />
+          <span>Online • Profile</span>
+        </span>
+      );
+    }
+
+    if (p.status === "admin") {
+      return (
+        <span
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-500/15 border border-indigo-500/30 text-[10px] font-semibold text-indigo-200"
+          title="Active in Admin Console"
+        >
+          <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 animate-pulse shrink-0" />
+          <Shield size={10} className="text-indigo-300 shrink-0" />
+          <span>Online • Admin</span>
+        </span>
+      );
+    }
+
+    return (
+      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-[10px] font-semibold text-emerald-300">
+        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+        <span>Online</span>
+      </span>
+    );
   };
 
   const formatLastSeen = (ts?: string | null) => {
@@ -782,14 +1158,40 @@ export default function AdminPortalPage() {
   };
 
   const statusCounts = useMemo(() => {
+    let online = 0;
+    let in_room = 0;
+    let in_chat = 0;
+    let in_call = 0;
+    let offline = 0;
+    let active = 0;
+    let suspended = 0;
+
+    users.forEach((u) => {
+      if (u.is_banned) suspended++;
+      else active++;
+      const p = getUserLivePresence(u);
+      if (p.status === "offline") {
+        offline++;
+      } else {
+        online++;
+        if (p.status === "in_room") in_room++;
+        if (p.status === "in_chat") in_chat++;
+        if (p.status === "in_call") in_call++;
+      }
+    });
+
     return {
       all: users.length,
-      active: users.filter((u) => !u.is_banned).length,
-      online: users.filter((u) => isUserActiveNow(u)).length,
-      offline: users.filter((u) => !isUserActiveNow(u)).length,
-      suspended: users.filter((u) => u.is_banned).length,
+      online,
+      in_room,
+      in_chat,
+      in_call,
+      offline,
+      active,
+      suspended,
     };
-  }, [users, onlineUserIds]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [users, onlineUserIds, onlineUserPresence, activeParticipantRoomMap, roomById]);
 
   // Report Filter Live Counts
   const reportCounts = useMemo(() => {
@@ -801,10 +1203,10 @@ export default function AdminPortalPage() {
     };
   }, [reports]);
 
-  // Filtered Users with orthogonal multi-dimensional filtering
+  // Filtered & sorted Users with orthogonal multi-dimensional filtering
   const filteredUsers = useMemo(() => {
     const q = (userSearch || "").toLowerCase().trim();
-    return users.filter((u) => {
+    const list = users.filter((u) => {
       if (q) {
         const uName = (u.username || "").toLowerCase();
         const uDisplay = (u.displayName || "").toLowerCase();
@@ -823,14 +1225,56 @@ export default function AdminPortalPage() {
         if (uRole !== roleFilter) return false;
       }
 
+      const liveStatus = getUserLivePresence(u).status;
       if (statusFilter === "active" && u.is_banned) return false;
-      if (statusFilter === "online" && !isUserActiveNow(u)) return false;
-      if (statusFilter === "offline" && isUserActiveNow(u)) return false;
+      if (statusFilter === "online" && liveStatus === "offline") return false;
+      if (statusFilter === "in_room" && liveStatus !== "in_room") return false;
+      if (statusFilter === "in_chat" && liveStatus !== "in_chat") return false;
+      if (statusFilter === "in_call" && liveStatus !== "in_call") return false;
+      if (statusFilter === "offline" && liveStatus !== "offline") return false;
       if (statusFilter === "suspended" && !u.is_banned) return false;
 
       return true;
     });
-  }, [users, userSearch, roleFilter, statusFilter, onlineUserIds]);
+
+    const LIVE_RANK: Record<UserActivityStatus, number> = {
+      in_call: 7,
+      in_room: 6,
+      in_chat: 5,
+      admin: 4,
+      browsing: 3,
+      profile: 3,
+      online: 2,
+      offline: 0,
+    };
+
+    const sorted = [...list];
+    if (userSort === "live") {
+      sorted.sort((a, b) => {
+        const rDiff =
+          LIVE_RANK[getUserLivePresence(b).status] -
+          LIVE_RANK[getUserLivePresence(a).status];
+        if (rDiff !== 0) return rDiff;
+        const tA = a.last_seen_at ? Date.parse(a.last_seen_at) || 0 : 0;
+        const tB = b.last_seen_at ? Date.parse(b.last_seen_at) || 0 : 0;
+        return tB - tA;
+      });
+    } else if (userSort === "name") {
+      sorted.sort((a, b) =>
+        (a.displayName || a.username || "").localeCompare(
+          b.displayName || b.username || ""
+        )
+      );
+    } else {
+      sorted.sort((a, b) => {
+        const tA = a.created_at ? Date.parse(a.created_at) || 0 : 0;
+        const tB = b.created_at ? Date.parse(b.created_at) || 0 : 0;
+        return tB - tA;
+      });
+    }
+    return sorted;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [users, userSearch, roleFilter, statusFilter, userSort, onlineUserIds, onlineUserPresence, activeParticipantRoomMap, roomById]);
 
   // Filtered Rooms with search and status filters
   const filteredRooms = useMemo(() => {
@@ -1165,7 +1609,26 @@ export default function AdminPortalPage() {
                   <Users size={13} className="text-indigo-400" />
                   <span>Total Members</span>
                 </div>
-                <div className="text-lg sm:text-2xl font-bold text-white">{totalUsersCount}</div>
+                <div className="flex items-baseline gap-2 flex-wrap">
+                  <span className="text-lg sm:text-2xl font-bold text-white">{totalUsersCount}</span>
+                  <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-300 bg-emerald-500/10 border border-emerald-500/20 px-1.5 py-0.5 rounded-full">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                    {statusCounts.online} online
+                  </span>
+                </div>
+                {(statusCounts.in_room > 0 || statusCounts.in_chat > 0 || statusCounts.in_call > 0) && (
+                  <div className="flex items-center gap-1.5 flex-wrap mt-1 text-[10px]">
+                    {statusCounts.in_room > 0 && (
+                      <span className="text-violet-300">{statusCounts.in_room} room</span>
+                    )}
+                    {statusCounts.in_chat > 0 && (
+                      <span className="text-sky-300">{statusCounts.in_chat} chat</span>
+                    )}
+                    {statusCounts.in_call > 0 && (
+                      <span className="text-amber-300">{statusCounts.in_call} call</span>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div className="bg-black/30 border border-white/5 rounded-2xl p-3 sm:p-3.5 flex flex-col justify-between">
@@ -1203,59 +1666,109 @@ export default function AdminPortalPage() {
           </div>
         </section>
 
-        {/* MODERN SEGMENTED TABS NAVIGATION */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 bg-[#12131C] border border-white/10 p-1 rounded-2xl shadow-lg">
+        {/* MODERN SEGMENTED TABS NAVIGATION (all tabs visible with zero horizontal scroll on mobile & desktop) */}
+        <div
+          className={`grid ${
+            isMainAdmin ? "grid-cols-5" : "grid-cols-4"
+          } gap-1 sm:gap-1.5 bg-[#12131C]/90 backdrop-blur-md border border-white/10 p-1 sm:p-1.5 rounded-2xl shadow-lg`}
+        >
           <button
             onClick={() => setActiveTab("users")}
-            className={`flex items-center justify-center gap-1.5 py-2 px-2 sm:px-3 rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
+            className={`relative flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 py-2 px-1 sm:px-3 sm:py-2.5 rounded-xl text-[10px] sm:text-sm font-semibold transition-all cursor-pointer min-w-0 ${
               activeTab === "users"
-                ? "bg-indigo-600 text-white shadow-md shadow-indigo-600/30"
-                : "text-slate-400 hover:text-white hover:bg-white/5"
+                ? "bg-gradient-to-r from-indigo-600 to-violet-600 text-white shadow-md shadow-indigo-600/25"
+                : "text-slate-400 hover:text-white hover:bg-white/[0.06]"
             }`}
           >
-            <Users size={14} className="shrink-0" />
-            <span className="truncate">Members ({users.length})</span>
+            <Users size={15} className="shrink-0 sm:w-3.5 sm:h-3.5" />
+            <span className="truncate">Members</span>
+            <span className={`hidden sm:inline text-[10px] px-1.5 py-0.5 rounded-full font-bold ${
+              activeTab === "users" ? "bg-white/20 text-white" : "bg-white/[0.06] text-slate-400"
+            }`}>
+              {users.length}
+            </span>
           </button>
 
           <button
             onClick={() => setActiveTab("rooms")}
-            className={`flex items-center justify-center gap-1.5 py-2 px-2 sm:px-3 rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
+            className={`relative flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 py-2 px-1 sm:px-3 sm:py-2.5 rounded-xl text-[10px] sm:text-sm font-semibold transition-all cursor-pointer min-w-0 ${
               activeTab === "rooms"
-                ? "bg-indigo-600 text-white shadow-md shadow-indigo-600/30"
-                : "text-slate-400 hover:text-white hover:bg-white/5"
+                ? "bg-gradient-to-r from-indigo-600 to-violet-600 text-white shadow-md shadow-indigo-600/25"
+                : "text-slate-400 hover:text-white hover:bg-white/[0.06]"
             }`}
           >
-            <Radio size={14} className="shrink-0" />
-            <span className="truncate">Rooms ({rooms.length})</span>
+            <Radio size={15} className="shrink-0 sm:w-3.5 sm:h-3.5" />
+            <span className="truncate">Rooms</span>
+            <span className={`hidden sm:inline text-[10px] px-1.5 py-0.5 rounded-full font-bold ${
+              activeTab === "rooms" ? "bg-white/20 text-white" : "bg-white/[0.06] text-slate-400"
+            }`}>
+              {rooms.length}
+            </span>
           </button>
 
           <button
             onClick={() => setActiveTab("desk")}
-            className={`flex items-center justify-center gap-1.5 py-2 px-2 sm:px-3 rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
+            className={`relative flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 py-2 px-1 sm:px-3 sm:py-2.5 rounded-xl text-[10px] sm:text-sm font-semibold transition-all cursor-pointer min-w-0 ${
               activeTab === "desk"
-                ? "bg-indigo-600 text-white shadow-md shadow-indigo-600/30"
-                : "text-slate-400 hover:text-white hover:bg-white/5"
+                ? "bg-gradient-to-r from-indigo-600 to-violet-600 text-white shadow-md shadow-indigo-600/25"
+                : "text-slate-400 hover:text-white hover:bg-white/[0.06]"
             }`}
           >
-            <ShieldAlert size={14} className="shrink-0 text-rose-400" />
+            <ShieldAlert size={15} className="shrink-0 sm:w-3.5 sm:h-3.5 text-rose-400" />
             <span className="truncate">Desk</span>
             {totalDeskCount > 0 && (
-              <span className="ml-0.5 px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/30">
-                {totalDeskCount}
-              </span>
+              <>
+                <span className="sm:hidden absolute top-1 right-1.5 min-w-[14px] h-[14px] px-1 rounded-full text-[9px] font-black leading-[14px] bg-rose-500 text-white text-center">
+                  {totalDeskCount}
+                </span>
+                <span className="hidden sm:inline px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/30">
+                  {totalDeskCount}
+                </span>
+              </>
             )}
           </button>
 
+          {isMainAdmin && (
+            <button
+              onClick={() => {
+                setActiveTab("links");
+                if (guestLinks.length === 0 && !isLoadingLinks) {
+                  fetchIdentityLinks();
+                }
+              }}
+              className={`relative flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 py-2 px-1 sm:px-3 sm:py-2.5 rounded-xl text-[10px] sm:text-sm font-semibold transition-all cursor-pointer min-w-0 ${
+                activeTab === "links"
+                  ? "bg-gradient-to-r from-indigo-600 to-violet-600 text-white shadow-md shadow-indigo-600/25"
+                  : "text-slate-400 hover:text-white hover:bg-white/[0.06]"
+              }`}
+            >
+              <Link2 size={15} className="shrink-0 sm:w-3.5 sm:h-3.5 text-amber-400" />
+              <span className="truncate">Links</span>
+              {(linkStats.highMatches > 0 || linkStats.sameRoomConflicts > 0) && (
+                <>
+                  <span className="sm:hidden absolute top-1 right-1.5 min-w-[14px] h-[14px] px-1 rounded-full text-[9px] font-black leading-[14px] bg-amber-500 text-black text-center">
+                    {linkStats.sameRoomConflicts > 0 ? "!" : linkStats.highMatches}
+                  </span>
+                  <span className="hidden sm:inline px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/35">
+                    {linkStats.sameRoomConflicts > 0
+                      ? `${linkStats.sameRoomConflicts}!`
+                      : linkStats.highMatches}
+                  </span>
+                </>
+              )}
+            </button>
+          )}
+
           <button
             onClick={() => setActiveTab("stats")}
-            className={`flex items-center justify-center gap-1.5 py-2 px-2 sm:px-3 rounded-xl text-xs sm:text-sm font-semibold transition-all cursor-pointer ${
+            className={`relative flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 py-2 px-1 sm:px-3 sm:py-2.5 rounded-xl text-[10px] sm:text-sm font-semibold transition-all cursor-pointer min-w-0 ${
               activeTab === "stats"
-                ? "bg-indigo-600 text-white shadow-md shadow-indigo-600/30"
-                : "text-slate-400 hover:text-white hover:bg-white/5"
+                ? "bg-gradient-to-r from-indigo-600 to-violet-600 text-white shadow-md shadow-indigo-600/25"
+                : "text-slate-400 hover:text-white hover:bg-white/[0.06]"
             }`}
           >
-            <Sparkles size={14} className="shrink-0" />
-            <span className="truncate">Policies</span>
+            <Sparkles size={15} className="shrink-0 sm:w-3.5 sm:h-3.5" />
+            <span className="truncate">Rules</span>
           </button>
         </div>
 
@@ -1263,36 +1776,111 @@ export default function AdminPortalPage() {
         {activeTab === "users" && (
           <div className="space-y-4">
             
-            {/* Search Bar & Multi-dimensional Filter Controls */}
-            <div className="bg-[#11121A] border border-white/10 p-3.5 sm:p-4 rounded-2xl shadow-md space-y-3">
-              {/* Search input */}
-              <div className="relative">
-                <Search size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
-                <input
-                  type="text"
-                  placeholder="Search members by username, display name, handle, or bio..."
-                  value={userSearch}
-                  onChange={(e) => setUserSearch(e.target.value)}
-                  className="w-full pl-9 pr-8 py-2 bg-black/40 border border-white/10 rounded-xl text-xs sm:text-sm text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
-                />
-                {userSearch && (
-                  <button
-                    onClick={() => setUserSearch("")}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300 p-0.5 cursor-pointer"
-                  >
-                    <X size={13} />
-                  </button>
-                )}
+            {/* Search Bar & Zero-Scroll Filter Controls (compact dropdowns on mobile, full pill rows on desktop) */}
+            <div className="bg-[#11121A] border border-white/10 p-3.5 sm:p-4 rounded-2xl shadow-lg space-y-3">
+              {/* Row 1: Search + Desktop Sort */}
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+                <div className="relative flex-1">
+                  <Search size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="text"
+                    placeholder="Search name, @handle, or ID..."
+                    value={userSearch}
+                    onChange={(e) => setUserSearch(e.target.value)}
+                    className="w-full pl-9 pr-8 py-2.5 bg-black/40 border border-white/10 rounded-xl text-xs sm:text-sm text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500/80 transition-colors"
+                  />
+                  {userSearch && (
+                    <button
+                      onClick={() => setUserSearch("")}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300 p-1 cursor-pointer"
+                    >
+                      <X size={13} />
+                    </button>
+                  )}
+                </div>
+
+                {/* Desktop Sort dropdown */}
+                <div className="hidden sm:block shrink-0">
+                  <AdminSelect
+                    value={userSort}
+                    onChange={(val) => setUserSort(val)}
+                    leadingIcon={<SlidersHorizontal size={12} />}
+                    align="right"
+                    ariaLabel="Sort members"
+                    triggerClassName="py-2.5 min-w-[152px]"
+                    options={[
+                      { value: "live", label: "Sort: Live First", dotClass: "bg-emerald-400" },
+                      { value: "newest", label: "Sort: Newest", dotClass: "bg-indigo-400" },
+                      { value: "name", label: "Sort: A – Z", dotClass: "bg-slate-400" },
+                    ]}
+                  />
+                </div>
               </div>
 
-              {/* Two-Tier Filter Controls: Roles + Status */}
-              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 pt-1 border-t border-white/5">
-                {/* Role Filters */}
-                <div className="flex items-center gap-1.5 overflow-x-auto pb-1 lg:pb-0 no-scrollbar">
-                  <span className="text-[11px] font-semibold text-slate-400 mr-1 shrink-0 flex items-center gap-1">
-                    <Filter size={11} />
-                    <span>Role:</span>
+              {/* MOBILE ONLY: Zero-scroll 2-column custom dark dropdowns + count/sort row */}
+              <div className="sm:hidden space-y-2 pt-2 border-t border-white/[0.06]">
+                <div className="grid grid-cols-2 gap-2">
+                  <AdminSelect
+                    label="Role"
+                    value={roleFilter}
+                    onChange={(val) => setRoleFilter(val)}
+                    fullWidth
+                    align="left"
+                    options={[
+                      { value: "all", label: "All Roles", count: roleCounts.all, dotClass: "bg-indigo-400" },
+                      { value: "super_admin", label: "Founders", count: roleCounts.super_admin, icon: <Crown size={11} className="text-amber-400" /> },
+                      { value: "admin", label: "Admins", count: roleCounts.admin, icon: <Shield size={11} className="text-indigo-400" /> },
+                      { value: "manager", label: "Managers", count: roleCounts.manager, icon: <Sparkles size={11} className="text-emerald-400" /> },
+                      { value: "user", label: "Members", count: roleCounts.user, dotClass: "bg-slate-400" },
+                    ]}
+                  />
+
+                  <AdminSelect
+                    label="Status"
+                    value={statusFilter}
+                    onChange={(val) => setStatusFilter(val)}
+                    fullWidth
+                    align="right"
+                    options={[
+                      { value: "all", label: "All", count: statusCounts.all, dotClass: "bg-slate-400" },
+                      { value: "online", label: "Online", count: statusCounts.online, dotClass: "bg-emerald-400" },
+                      { value: "in_room", label: "In Room", count: statusCounts.in_room, icon: <Radio size={11} className="text-violet-400" /> },
+                      { value: "in_chat", label: "In Chat", count: statusCounts.in_chat, icon: <MessageCircle size={11} className="text-sky-400" /> },
+                      { value: "in_call", label: "In Call", count: statusCounts.in_call, icon: <Phone size={11} className="text-amber-400" /> },
+                      { value: "offline", label: "Offline", count: statusCounts.offline, dotClass: "bg-slate-500" },
+                      { value: "active", label: "Allowed", count: statusCounts.active, dotClass: "bg-indigo-400" },
+                      { value: "suspended", label: "Suspended", count: statusCounts.suspended, icon: <Ban size={11} className="text-rose-400" /> },
+                    ]}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-2 pt-0.5">
+                  <span className="text-[11px] text-slate-400">
+                    Showing <strong className="text-white">{filteredUsers.length}</strong> of {users.length}
                   </span>
+                  <AdminSelect
+                    value={userSort}
+                    onChange={(val) => setUserSort(val)}
+                    leadingIcon={<SlidersHorizontal size={11} />}
+                    size="sm"
+                    align="right"
+                    ariaLabel="Sort members"
+                    options={[
+                      { value: "live", label: "Live First", dotClass: "bg-emerald-400" },
+                      { value: "newest", label: "Newest", dotClass: "bg-indigo-400" },
+                      { value: "name", label: "A – Z", dotClass: "bg-slate-400" },
+                    ]}
+                  />
+                </div>
+              </div>
+
+              {/* DESKTOP ONLY: Full wrapped Role & Status pill rows */}
+              <div className="hidden sm:flex items-center gap-2 pt-2.5 border-t border-white/[0.06]">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 w-12 shrink-0 flex items-center gap-1">
+                  <Filter size={10} />
+                  <span>Role</span>
+                </span>
+                <div className="flex items-center gap-1.5 flex-wrap flex-1 min-w-0">
                   {(
                     [
                       { id: "all", label: "All Roles", count: roleCounts.all },
@@ -1305,115 +1893,93 @@ export default function AdminPortalPage() {
                     <button
                       key={rf.id}
                       onClick={() => setRoleFilter(rf.id)}
-                      className={`px-2.5 py-1 rounded-xl text-xs font-semibold whitespace-nowrap transition-all cursor-pointer shrink-0 flex items-center gap-1.5 ${
+                      className={`px-2.5 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition-all cursor-pointer shrink-0 flex items-center gap-1.5 border ${
                         roleFilter === rf.id
-                          ? "bg-indigo-600 text-white shadow-sm"
-                          : "bg-black/30 text-slate-400 hover:text-slate-200"
+                          ? "bg-indigo-600 border-indigo-500 text-white shadow-sm shadow-indigo-600/20"
+                          : "bg-black/30 border-white/[0.06] text-slate-400 hover:text-slate-100 hover:border-white/15"
                       }`}
                     >
                       <span>{rf.label}</span>
-                      <span className={`text-[10px] px-1.5 py-0.2 rounded-full ${
-                        roleFilter === rf.id ? "bg-white/20 text-white" : "bg-white/5 text-slate-500"
+                      <span className={`text-[10px] px-1.5 py-0.2 rounded-full tabular-nums ${
+                        roleFilter === rf.id ? "bg-white/20 text-white" : "bg-white/[0.06] text-slate-500"
                       }`}>
                         {rf.count}
                       </span>
                     </button>
                   ))}
                 </div>
+              </div>
 
-                {/* Status Filters: Active vs Suspended */}
-                <div className="flex items-center gap-1.5 overflow-x-auto pb-1 lg:pb-0 no-scrollbar shrink-0">
-                  <span className="text-[11px] font-semibold text-slate-400 mr-1 shrink-0">Status:</span>
-                  <button
-                    onClick={() => setStatusFilter("all")}
-                    className={`px-2.5 py-1 rounded-xl text-xs font-semibold whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 ${
-                      statusFilter === "all"
-                        ? "bg-white/20 text-white shadow-sm"
-                        : "bg-black/30 text-slate-400 hover:text-slate-200"
-                    }`}
-                  >
-                    <span>All</span>
-                    <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-white/5 text-slate-400">
-                      {statusCounts.all}
-                    </span>
-                  </button>
-
-                  <button
-                    onClick={() => setStatusFilter("online")}
-                    className={`px-2.5 py-1 rounded-xl text-xs font-semibold whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 ${
-                      statusFilter === "online"
-                        ? "bg-emerald-600 text-white shadow-sm"
-                        : "bg-black/30 text-slate-400 hover:text-emerald-300"
-                    }`}
-                  >
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                    <span>Online</span>
-                    <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-emerald-500/10 text-emerald-300">
-                      {statusCounts.online}
-                    </span>
-                  </button>
-
-                  <button
-                    onClick={() => setStatusFilter("offline")}
-                    className={`px-2.5 py-1 rounded-xl text-xs font-semibold whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 ${
-                      statusFilter === "offline"
-                        ? "bg-slate-600 text-white shadow-sm"
-                        : "bg-black/30 text-slate-400 hover:text-slate-200"
-                    }`}
-                  >
-                    <span className="w-1.5 h-1.5 rounded-full bg-slate-500" />
-                    <span>Offline</span>
-                    <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-white/5 text-slate-400">
-                      {statusCounts.offline}
-                    </span>
-                  </button>
-
-                  <button
-                    onClick={() => setStatusFilter("active")}
-                    className={`px-2.5 py-1 rounded-xl text-xs font-semibold whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 ${
-                      statusFilter === "active"
-                        ? "bg-indigo-600 text-white shadow-sm"
-                        : "bg-black/30 text-slate-400 hover:text-indigo-300"
-                    }`}
-                  >
-                    <span>Allowed</span>
-                    <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-indigo-500/10 text-indigo-300">
-                      {statusCounts.active}
-                    </span>
-                  </button>
-
-                  <button
-                    onClick={() => setStatusFilter("suspended")}
-                    className={`px-2.5 py-1 rounded-xl text-xs font-semibold whitespace-nowrap transition-all cursor-pointer flex items-center gap-1.5 ${
-                      statusFilter === "suspended"
-                        ? "bg-rose-600 text-white shadow-sm"
-                        : "bg-black/30 text-slate-400 hover:text-rose-300"
-                    }`}
-                  >
-                    <Ban size={11} className="text-rose-400" />
-                    <span>Suspended</span>
-                    <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-rose-500/10 text-rose-300">
-                      {statusCounts.suspended}
-                    </span>
-                  </button>
+              <div className="hidden sm:flex items-center gap-2 pt-2 border-t border-white/[0.04]">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 w-12 shrink-0">
+                  Status
+                </span>
+                <div className="flex items-center gap-1.5 flex-wrap flex-1 min-w-0">
+                  {(
+                    [
+                      { id: "all", label: "All", count: statusCounts.all, activeCls: "bg-white/15 border-white/25 text-white", dotCls: "" },
+                      { id: "online", label: "Online", count: statusCounts.online, activeCls: "bg-emerald-600 border-emerald-500 text-white", dotCls: "bg-emerald-400 animate-pulse" },
+                      { id: "in_room", label: "In Room", count: statusCounts.in_room, activeCls: "bg-violet-600 border-violet-500 text-white", icon: "room" },
+                      { id: "in_chat", label: "In Chat", count: statusCounts.in_chat, activeCls: "bg-sky-600 border-sky-500 text-white", icon: "chat" },
+                      { id: "in_call", label: "In Call", count: statusCounts.in_call, activeCls: "bg-amber-600 border-amber-500 text-white", icon: "call" },
+                      { id: "offline", label: "Offline", count: statusCounts.offline, activeCls: "bg-slate-600 border-slate-500 text-white", dotCls: "bg-slate-500" },
+                      { id: "active", label: "Allowed", count: statusCounts.active, activeCls: "bg-indigo-600 border-indigo-500 text-white", dotCls: "" },
+                      { id: "suspended", label: "Suspended", count: statusCounts.suspended, activeCls: "bg-rose-600 border-rose-500 text-white", icon: "ban" },
+                    ] as const
+                  ).map((sf) => {
+                    const isActive = statusFilter === sf.id;
+                    return (
+                      <button
+                        key={sf.id}
+                        onClick={() => setStatusFilter(sf.id)}
+                        className={`px-2.5 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition-all cursor-pointer shrink-0 flex items-center gap-1.5 border ${
+                          isActive
+                            ? `${sf.activeCls} shadow-sm`
+                            : "bg-black/30 border-white/[0.06] text-slate-400 hover:text-slate-100 hover:border-white/15"
+                        }`}
+                      >
+                        {"dotCls" in sf && sf.dotCls && (
+                          <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${isActive ? "bg-white" : sf.dotCls}`} />
+                        )}
+                        {"icon" in sf && sf.icon === "room" && (
+                          <Radio size={11} className={isActive ? "text-white" : "text-violet-400"} />
+                        )}
+                        {"icon" in sf && sf.icon === "chat" && (
+                          <MessageCircle size={11} className={isActive ? "text-white" : "text-sky-400"} />
+                        )}
+                        {"icon" in sf && sf.icon === "call" && (
+                          <Phone size={11} className={isActive ? "text-white" : "text-amber-400"} />
+                        )}
+                        {"icon" in sf && sf.icon === "ban" && (
+                          <Ban size={11} className={isActive ? "text-white" : "text-rose-400"} />
+                        )}
+                        <span>{sf.label}</span>
+                        <span className={`text-[10px] px-1.5 py-0.2 rounded-full tabular-nums ${
+                          isActive ? "bg-white/20 text-white" : "bg-white/[0.06] text-slate-500"
+                        }`}>
+                          {sf.count}
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
               {/* Active Filter Summary Bar */}
               {(userSearch.trim() || roleFilter !== "all" || statusFilter !== "all") && (
-                <div className="flex items-center justify-between text-xs text-slate-400 bg-black/25 px-3 py-1.5 rounded-xl border border-white/5">
-                  <div className="flex items-center gap-1.5 truncate">
+                <div className="flex items-center justify-between text-xs text-slate-400 bg-black/30 px-3 py-2 rounded-xl border border-white/[0.06]">
+                  <div className="flex items-center gap-1.5 flex-wrap">
                     <span>Showing <strong className="text-white">{filteredUsers.length}</strong> of {users.length} members</span>
                     {roleFilter !== "all" && (
-                      <span className="px-1.5 py-0.2 rounded bg-indigo-500/20 text-indigo-300 text-[10px] font-bold uppercase">
-                        {roleFilter}
+                      <span className="px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 text-[10px] font-bold uppercase">
+                        {roleFilter.replace("_", " ")}
                       </span>
                     )}
                     {statusFilter !== "all" && (
-                      <span className={`px-1.5 py-0.2 rounded text-[10px] font-bold uppercase ${
+                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
                         statusFilter === "suspended" ? "bg-rose-500/20 text-rose-300" : "bg-emerald-500/20 text-emerald-300"
                       }`}>
-                        {statusFilter}
+                        {statusFilter.replace("_", " ")}
                       </span>
                     )}
                   </div>
@@ -1423,9 +1989,10 @@ export default function AdminPortalPage() {
                       setRoleFilter("all");
                       setStatusFilter("all");
                     }}
-                    className="text-xs text-indigo-400 hover:text-indigo-300 underline cursor-pointer shrink-0 ml-2"
+                    className="text-xs font-semibold text-indigo-400 hover:text-indigo-300 cursor-pointer shrink-0 ml-2 flex items-center gap-1"
                   >
-                    Reset filters
+                    <X size={12} />
+                    <span>Clear</span>
                   </button>
                 </div>
               )}
@@ -1489,22 +2056,31 @@ export default function AdminPortalPage() {
                 return (
                   <div
                     key={u.id}
-                    className="bg-[#11121A] border border-white/10 rounded-2xl p-4 space-y-3 shadow-lg"
+                    className={`rounded-2xl p-4 space-y-3 shadow-lg border transition-colors ${
+                      u.is_banned
+                        ? "bg-rose-950/15 border-rose-500/30"
+                        : "bg-[#11121A] border-white/10"
+                    }`}
                   >
-                    {/* Top row: Avatar + Name + Handle + Status Badge */}
+                    {/* Top row: Avatar with live corner dot + Name + Handle + Role/Suspended Pill */}
                     <div className="flex items-start justify-between gap-2.5">
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <div className="w-10 h-10 rounded-full overflow-hidden bg-indigo-900/40 border border-white/10 shrink-0 flex items-center justify-center">
-                          {u.avatar && typeof u.avatar === "string" && u.avatar.includes("http") ? (
-                            <img src={u.avatar} alt={u.username || "user"} className="w-full h-full object-cover" />
-                          ) : (
-                            <UserAvatar avatar={u.avatar || "user"} color="#6366F1" size="md" className="!rounded-full" />
-                          )}
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="relative shrink-0">
+                          <div className="w-11 h-11 rounded-full overflow-hidden bg-indigo-900/40 border border-white/10 flex items-center justify-center">
+                            {u.avatar && typeof u.avatar === "string" && u.avatar.includes("http") ? (
+                              <img src={u.avatar} alt={u.username || "user"} className="w-full h-full object-cover" />
+                            ) : (
+                              <UserAvatar avatar={u.avatar || "user"} color="#6366F1" size="md" className="!rounded-full" />
+                            )}
+                          </div>
+                          <span
+                            className={`absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 border-[#11121A] ${getPresenceDotClass(u)}`}
+                          />
                         </div>
 
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="font-bold text-white text-sm truncate max-w-[130px]">
+                            <span className="font-bold text-white text-sm truncate max-w-[150px]">
                               {u.displayName || u.username}
                             </span>
                             <button
@@ -1516,79 +2092,104 @@ export default function AdminPortalPage() {
                                 });
                                 setNewDisplayNameInput(u.displayName || u.username);
                               }}
-                              className="p-1 rounded text-slate-400 hover:text-white"
+                              className="p-1 rounded text-slate-500 hover:text-white"
                               title="Edit name"
                             >
                               <Edit3 size={11} />
                             </button>
-                            {isThisUserMainAdmin && (
-                              <span className="text-[9px] font-black px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30">
-                                FOUNDER
-                              </span>
-                            )}
                           </div>
 
                           <Link
                             href={`/profile/${u.id}`}
-                            className="text-xs text-indigo-300 hover:underline flex items-center gap-0.5 truncate"
+                            className="text-xs text-indigo-300 hover:underline inline-flex items-center gap-0.5 truncate"
                           >
                             <span>@{u.username}</span>
                             <ExternalLink size={10} className="text-slate-500 shrink-0" />
                           </Link>
-                          <div className="flex items-center gap-1.5 mt-1 flex-wrap">
-                            {isUserActiveNow(u) ? (
-                              <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-300">
-                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                                Online{u.current_junction_id ? " • In Room" : ""}
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-1 text-[10px] text-slate-500">
-                                <span className="w-1.5 h-1.5 rounded-full bg-slate-600" />
-                                Offline • {formatLastSeen(u.last_seen_at)}
-                              </span>
-                            )}
-                            {u.linked_banned_alt && (
-                              <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30">
-                                ⚠ Linked Alt
-                              </span>
-                            )}
-                          </div>
                         </div>
                       </div>
 
-                      {/* Status Dot Pill */}
-                      <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
-                          u.is_banned
-                            ? "bg-rose-500/15 border border-rose-500/30 text-rose-300"
-                            : "bg-emerald-500/10 border border-emerald-500/20 text-emerald-300"
-                        }`}
-                      >
-                        {u.is_banned ? "Suspended" : "Active"}
-                      </span>
+                      {/* Role or Suspended Badge (compact, zero clutter) */}
+                      <div className="flex flex-col items-end gap-1 shrink-0">
+                        {u.is_banned ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/15 border border-rose-500/35 text-rose-300">
+                            <Ban size={10} />
+                            Suspended
+                          </span>
+                        ) : isThisUserMainAdmin ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 border border-amber-500/30 text-amber-300">
+                            <Crown size={10} />
+                            Founder
+                          </span>
+                        ) : u.role === "admin" ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-500/15 border border-indigo-500/30 text-indigo-300">
+                            <Shield size={10} />
+                            Admin
+                          </span>
+                        ) : u.role === "manager" ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
+                            <Sparkles size={10} />
+                            Manager
+                          </span>
+                        ) : null}
+                      </div>
                     </div>
 
-                    {/* Bio Snippet (if any) */}
+                    {/* Live Presence & Link Badges Row */}
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      {renderPresenceBadge(u, false)}
+                      {u.linked_banned_alt && (
+                        <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                          ⚠ Linked Alt
+                        </span>
+                      )}
+                      {isMainAdmin && userLinkSummaries[u.id]?.linkedGuestCount > 0 && (
+                        <button
+                          onClick={() => {
+                            setLinksFilter("all");
+                            setLinksSearch(u.username);
+                            setActiveTab("links");
+                          }}
+                          className="text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-rose-500/15 text-rose-300 border border-rose-500/30 hover:bg-rose-500/25 cursor-pointer"
+                          title="View linked guest sessions for this member"
+                        >
+                          <Link2 size={8} className="inline mr-0.5" />
+                          {userLinkSummaries[u.id].linkedGuestCount} Guest{userLinkSummaries[u.id].linkedGuestCount > 1 ? "s" : ""}
+                        </button>
+                      )}
+                      {isMainAdmin && userLinkSummaries[u.id]?.linkedAltCount > 0 && (
+                        <button
+                          onClick={() => {
+                            setLinksFilter("alts");
+                            setLinksSearch(u.username);
+                            setActiveTab("links");
+                          }}
+                          className="text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-purple-500/15 text-purple-300 border border-purple-500/30 hover:bg-purple-500/25 cursor-pointer"
+                        >
+                          {userLinkSummaries[u.id].linkedAltCount} Alt
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Bio Snippet (only if present) */}
                     {u.bio && (
-                      <p className="text-[11px] text-slate-400 line-clamp-2 bg-black/20 p-2 rounded-xl border border-white/5">
+                      <p className="text-[11px] text-slate-400 line-clamp-2 bg-black/25 px-2.5 py-2 rounded-xl border border-white/[0.05]">
                         {u.bio}
                       </p>
                     )}
 
-                    {/* Bottom Action Bar: Role Dropdown + Quick Buttons */}
-                    <div className="flex items-center justify-between gap-2 pt-2 border-t border-white/5">
-                      {/* Role selection */}
+                    {/* Bottom Action Bar: Styled Role Select + Touch-Friendly Action Buttons */}
+                    <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-white/[0.06]">
                       <div className="flex-1 min-w-0">
                         {isThisUserMainAdmin ? (
-                          <span className="text-[11px] font-bold text-amber-300 flex items-center gap-1">
+                          <span className="text-[11px] font-bold text-amber-300/90 flex items-center gap-1.5">
                             <Crown size={12} className="text-amber-400" />
                             Root Main Admin
                           </span>
                         ) : isMainAdmin ? (
-                          <select
-                            value={u.role || "user"}
-                            onChange={(e) => {
-                              const nextRole = e.target.value as UserRole;
+                          <AdminSelect
+                            value={(u.role || "user") as UserRole}
+                            onChange={(nextRole) => {
                               setPendingAction({
                                 type: "role_change",
                                 targetId: u.id,
@@ -1596,12 +2197,15 @@ export default function AdminPortalPage() {
                                 newRole: nextRole,
                               });
                             }}
-                            className="w-full bg-black/60 border border-white/10 rounded-xl px-2 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500 cursor-pointer"
-                          >
-                            <option value="user">Member (Default)</option>
-                            <option value="manager">⭐ Manager</option>
-                            <option value="admin">🛡️ Admin</option>
-                          </select>
+                            fullWidth
+                            align="left"
+                            ariaLabel={`Assign role for ${u.username}`}
+                            options={[
+                              { value: "user", label: "Member", dotClass: "bg-slate-400" },
+                              { value: "manager", label: "Manager", icon: <Sparkles size={11} className="text-emerald-400" />, accentClass: "text-emerald-200" },
+                              { value: "admin", label: "Admin", icon: <Shield size={11} className="text-indigo-400" />, accentClass: "text-indigo-200" },
+                            ]}
+                          />
                         ) : (
                           <span className="text-xs text-slate-400 capitalize">
                             Role: {u.role || "Member"}
@@ -1609,10 +2213,8 @@ export default function AdminPortalPage() {
                         )}
                       </div>
 
-                      {/* Action buttons (Ban / Delete) */}
                       {!isThisUserMainAdmin && (
                         <div className="flex items-center gap-1.5 shrink-0">
-                          {/* Ban / Unblock Buttons (Admins Only) */}
                           {canSuspendPlatformUser(u) && (
                             <>
                               {!u.is_banned && u.linked_banned_alt && (
@@ -1625,7 +2227,7 @@ export default function AdminPortalPage() {
                                       newBanState: false,
                                     });
                                   }}
-                                  className="p-2 rounded-xl text-xs font-semibold flex items-center gap-1 transition-colors bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                                  className="px-2.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-1 bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
                                   title="Unblock Device / Lift Restrictions"
                                 >
                                   <Unlock size={13} />
@@ -1640,19 +2242,27 @@ export default function AdminPortalPage() {
                                     newBanState: !u.is_banned,
                                   });
                                 }}
-                                className={`p-2 rounded-xl text-xs font-semibold flex items-center gap-1 transition-colors ${
+                                className={`px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors ${
                                   u.is_banned
                                     ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
                                     : "bg-rose-500/15 text-rose-300 border border-rose-500/30"
                                 }`}
-                                title={u.is_banned ? "Lift Ban" : "Suspend Account"}
                               >
-                                {u.is_banned ? <Unlock size={13} /> : <Ban size={13} />}
+                                {u.is_banned ? (
+                                  <>
+                                    <Unlock size={12} />
+                                    <span>Lift</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Ban size={12} />
+                                    <span>Suspend</span>
+                                  </>
+                                )}
                               </button>
                             </>
                           )}
 
-                          {/* Delete Account */}
                           {(isMainAdmin || isStaffAdmin) && (
                             <button
                               onClick={() => {
@@ -1662,10 +2272,10 @@ export default function AdminPortalPage() {
                                   targetName: u.username,
                                 });
                               }}
-                              className="p-2 rounded-xl bg-white/5 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 transition-colors"
+                              className="p-2 rounded-xl bg-white/[0.04] hover:bg-rose-500/20 border border-white/[0.06] text-slate-400 hover:text-rose-300 transition-colors"
                               title="Delete Account"
                             >
-                              <Trash2 size={13} />
+                              <Trash2 size={14} />
                             </button>
                           )}
 
@@ -1683,33 +2293,45 @@ export default function AdminPortalPage() {
 
             {/* DESKTOP VIEW: POLISHED MODERN DATA TABLE */}
             {!isLoadingData && (
-              <div className="hidden md:block bg-[#11121A] border border-white/10 rounded-3xl overflow-hidden shadow-xl">
-              <div className="overflow-x-auto">
+              <div className="hidden md:block bg-[#11121A] border border-white/10 rounded-3xl overflow-visible shadow-xl">
+              <div className="overflow-x-auto lg:overflow-visible">
                 <table className="w-full text-left text-xs sm:text-sm border-collapse">
                   <thead>
-                    <tr className="border-b border-white/5 bg-white/[0.02] text-slate-400 font-semibold">
-                      <th className="px-5 py-3.5">Member</th>
-                      <th className="px-5 py-3.5">Current Role</th>
-                      <th className="px-5 py-3.5">Status</th>
-                      <th className="px-5 py-3.5 text-center">Assign Role</th>
-                      <th className="px-5 py-3.5 text-right">Actions</th>
+                    <tr className="border-b border-white/[0.07] bg-white/[0.02] text-slate-400/90 text-[11px] font-bold uppercase tracking-wider">
+                      <th className="px-5 py-3.5 rounded-tl-3xl">Member</th>
+                      <th className="px-4 py-3.5">Role</th>
+                      <th className="px-4 py-3.5">Live Presence</th>
+                      <th className="px-4 py-3.5 text-center">Assign Role</th>
+                      <th className="px-5 py-3.5 text-right rounded-tr-3xl">Actions</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-white/5">
+                  <tbody className="divide-y divide-white/[0.05]">
                     {filteredUsers.map((u) => {
                       const isThisUserMainAdmin = u.role === "super_admin";
 
                       return (
-                        <tr key={u.id} className="hover:bg-white/[0.02] transition-colors">
+                        <tr
+                          key={u.id}
+                          className={`transition-colors ${
+                            u.is_banned
+                              ? "bg-rose-950/10 hover:bg-rose-950/20"
+                              : "hover:bg-white/[0.025]"
+                          }`}
+                        >
                           {/* Member Info */}
-                          <td className="px-5 py-4">
+                          <td className="px-5 py-3.5">
                             <div className="flex items-center gap-3">
-                              <div className="w-10 h-10 rounded-full overflow-hidden bg-indigo-900/40 border border-white/10 shrink-0 flex items-center justify-center">
-                                {u.avatar && typeof u.avatar === "string" && u.avatar.includes("http") ? (
-                                  <img src={u.avatar} alt={u.username || "user"} className="w-full h-full object-cover" />
-                                ) : (
-                                  <UserAvatar avatar={u.avatar || "user"} color="#6366F1" size="md" className="!rounded-full" />
-                                )}
+                              <div className="relative shrink-0">
+                                <div className="w-10 h-10 rounded-full overflow-hidden bg-indigo-900/40 border border-white/10 flex items-center justify-center">
+                                  {u.avatar && typeof u.avatar === "string" && u.avatar.includes("http") ? (
+                                    <img src={u.avatar} alt={u.username || "user"} className="w-full h-full object-cover" />
+                                  ) : (
+                                    <UserAvatar avatar={u.avatar || "user"} color="#6366F1" size="md" className="!rounded-full" />
+                                  )}
+                                </div>
+                                <span
+                                  className={`absolute bottom-0 right-0 w-2.5 h-2.5 rounded-full border-2 border-[#11121A] ${getPresenceDotClass(u)}`}
+                                />
                               </div>
                               <div className="min-w-0">
                                 <div className="flex items-center gap-1.5 flex-wrap">
@@ -1725,98 +2347,115 @@ export default function AdminPortalPage() {
                                       });
                                       setNewDisplayNameInput(u.displayName || u.username);
                                     }}
-                                    className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+                                    className="p-1 rounded-lg text-slate-500 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
                                     title="Edit Shown Name"
                                   >
-                                    <Edit3 size={12} />
+                                    <Edit3 size={11} />
                                   </button>
                                   <Link
                                     href={`/profile/${u.id}`}
-                                    className="text-xs text-indigo-300 hover:text-indigo-200 transition-colors truncate flex items-center gap-0.5"
+                                    className="text-xs text-indigo-300/90 hover:text-indigo-200 transition-colors truncate inline-flex items-center gap-0.5"
                                     title="View Profile"
                                   >
                                     <span>@{u.username}</span>
                                     <ExternalLink size={10} className="text-slate-500" />
                                   </Link>
                                   {isThisUserMainAdmin && (
-                                    <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                                    <span className="text-[9px] font-black px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 tracking-wide">
                                       FOUNDER
                                     </span>
                                   )}
                                 </div>
-                                <div className="flex items-center gap-2 mt-0.5 flex-wrap">
-                                  <p className="text-[11px] text-slate-400 truncate max-w-[180px]">
-                                    {u.bio || "No bio set"}
-                                  </p>
-                                  {isUserActiveNow(u) ? (
-                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-[10px] font-semibold text-emerald-300">
-                                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                                      Online
-                                    </span>
-                                  ) : (
-                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-white/[0.04] border border-white/[0.06] text-[10px] text-slate-400">
-                                      <span className="w-1.5 h-1.5 rounded-full bg-slate-500" />
-                                      {formatLastSeen(u.last_seen_at)}
-                                    </span>
-                                  )}
-                                  {u.linked_banned_alt && (
-                                    <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30">
-                                      ⚠ Linked Alt
-                                    </span>
-                                  )}
-                                </div>
+                                {(u.bio || u.linked_banned_alt || (isMainAdmin && (userLinkSummaries[u.id]?.linkedGuestCount > 0 || userLinkSummaries[u.id]?.linkedAltCount > 0))) && (
+                                  <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
+                                    {u.bio && (
+                                      <p className="text-[11px] text-slate-400/90 truncate max-w-[200px]">
+                                        {u.bio}
+                                      </p>
+                                    )}
+                                    {u.linked_banned_alt && (
+                                      <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                                        ⚠ Linked Alt
+                                      </span>
+                                    )}
+                                    {isMainAdmin && userLinkSummaries[u.id]?.linkedGuestCount > 0 && (
+                                      <button
+                                        onClick={() => {
+                                          setLinksFilter("all");
+                                          setLinksSearch(u.username);
+                                          setActiveTab("links");
+                                        }}
+                                        className="inline-flex items-center gap-0.5 text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-rose-500/15 text-rose-300 border border-rose-500/30 hover:bg-rose-500/25 cursor-pointer"
+                                        title="View linked guest sessions for this member"
+                                      >
+                                        <Link2 size={8} />
+                                        {userLinkSummaries[u.id].linkedGuestCount} Guest{userLinkSummaries[u.id].linkedGuestCount > 1 ? "s" : ""}
+                                      </button>
+                                    )}
+                                    {isMainAdmin && userLinkSummaries[u.id]?.linkedAltCount > 0 && (
+                                      <button
+                                        onClick={() => {
+                                          setLinksFilter("alts");
+                                          setLinksSearch(u.username);
+                                          setActiveTab("links");
+                                        }}
+                                        className="inline-flex items-center gap-0.5 text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-purple-500/15 text-purple-300 border border-purple-500/30 hover:bg-purple-500/25 cursor-pointer"
+                                        title="View linked registered alt accounts"
+                                      >
+                                        {userLinkSummaries[u.id].linkedAltCount} Alt
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
                               </div>
                             </div>
                           </td>
 
                           {/* Role Badge */}
-                          <td className="px-5 py-4 whitespace-nowrap">
+                          <td className="px-4 py-3.5 whitespace-nowrap">
                             {isThisUserMainAdmin || u.role === "super_admin" ? (
-                              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold bg-amber-500/15 border border-amber-500/30 text-amber-300">
-                                <Crown size={12} className="text-amber-400" />
+                              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-500/15 border border-amber-500/30 text-amber-300">
+                                <Crown size={11} className="text-amber-400" />
                                 Main Admin
                               </span>
                             ) : u.role === "admin" ? (
-                              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold bg-indigo-500/15 border border-indigo-500/30 text-indigo-300">
-                                <Shield size={12} className="text-indigo-400" />
+                              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-indigo-500/15 border border-indigo-500/30 text-indigo-300">
+                                <Shield size={11} className="text-indigo-400" />
                                 Admin
                               </span>
                             ) : u.role === "manager" ? (
-                              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
-                                <Sparkles size={12} className="text-emerald-400" />
+                              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
+                                <Sparkles size={11} className="text-emerald-400" />
                                 Manager
                               </span>
                             ) : (
-                              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium bg-white/5 border border-white/10 text-slate-300">
+                              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium bg-white/[0.04] border border-white/10 text-slate-400">
                                 Member
                               </span>
                             )}
                           </td>
 
-                          {/* Status */}
-                          <td className="px-5 py-4 whitespace-nowrap">
-                            {u.is_banned ? (
-                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-rose-500/15 border border-rose-500/30 text-rose-300">
-                                <Ban size={11} className="text-rose-400" />
-                                Suspended
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/10 border border-emerald-500/20 text-emerald-300">
-                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                                Active
-                              </span>
-                            )}
+                          {/* Live Presence (shows Suspended badge only when banned) */}
+                          <td className="px-4 py-3.5 whitespace-nowrap">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {renderPresenceBadge(u, false)}
+                              {u.is_banned && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/15 border border-rose-500/35 text-rose-300">
+                                  <Ban size={10} className="text-rose-400" />
+                                  Suspended
+                                </span>
+                              )}
+                            </div>
                           </td>
 
                           {/* Role Select Dropdown */}
-                          <td className="px-5 py-4 text-center whitespace-nowrap">
+                          <td className="px-4 py-3.5 text-center whitespace-nowrap">
                             {isThisUserMainAdmin ? (
                               <span className="text-[11px] text-slate-500 italic">Root Authority</span>
                             ) : isMainAdmin ? (
-                              <select
-                                value={u.role || "user"}
-                                onChange={(e) => {
-                                  const nextRole = e.target.value as UserRole;
+                              <AdminSelect
+                                value={(u.role || "user") as UserRole}
+                                onChange={(nextRole) => {
                                   setPendingAction({
                                     type: "role_change",
                                     targetId: u.id,
@@ -1824,17 +2463,19 @@ export default function AdminPortalPage() {
                                     newRole: nextRole,
                                   });
                                 }}
-                                className="bg-black/50 border border-white/10 rounded-xl px-2.5 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500 cursor-pointer"
-                              >
-                                <option value="user">User (Default)</option>
-                                <option value="manager">Manager</option>
-                                <option value="admin">Admin</option>
-                              </select>
+                                align="right"
+                                triggerClassName="min-w-[132px]"
+                                ariaLabel={`Assign role for ${u.username}`}
+                                options={[
+                                  { value: "user", label: "Member", dotClass: "bg-slate-400" },
+                                  { value: "manager", label: "Manager", icon: <Sparkles size={11} className="text-emerald-400" />, accentClass: "text-emerald-200" },
+                                  { value: "admin", label: "Admin", icon: <Shield size={11} className="text-indigo-400" />, accentClass: "text-indigo-200" },
+                                ]}
+                              />
                             ) : (isStaffAdmin || isManager) && (u.role === "user" || !u.role) ? (
-                              <select
-                                value={u.role || "user"}
-                                onChange={(e) => {
-                                  const nextRole = e.target.value as UserRole;
+                              <AdminSelect
+                                value={(u.role || "user") as UserRole}
+                                onChange={(nextRole) => {
                                   setPendingAction({
                                     type: "role_change",
                                     targetId: u.id,
@@ -1842,11 +2483,14 @@ export default function AdminPortalPage() {
                                     newRole: nextRole,
                                   });
                                 }}
-                                className="bg-black/50 border border-emerald-500/30 rounded-xl px-2.5 py-1.5 text-xs text-emerald-300 focus:outline-none focus:border-emerald-500 cursor-pointer"
-                              >
-                                <option value="user">User (Default)</option>
-                                <option value="manager">⭐ Appoint Manager</option>
-                              </select>
+                                align="right"
+                                triggerClassName="min-w-[138px] border-emerald-500/30 text-emerald-300"
+                                ariaLabel={`Appoint role for ${u.username}`}
+                                options={[
+                                  { value: "user", label: "Member", dotClass: "bg-slate-400" },
+                                  { value: "manager", label: "Appoint Manager", icon: <Sparkles size={11} className="text-emerald-400" />, accentClass: "text-emerald-200" },
+                                ]}
+                              />
                             ) : (
                               <span
                                 className="text-[11px] text-slate-500 border border-white/5 px-2 py-1 rounded-lg bg-black/20"
@@ -2056,19 +2700,48 @@ export default function AdminPortalPage() {
 
                           <div className="flex items-center gap-1 flex-wrap min-h-[28px]">
                             {room.participants && room.participants.length > 0 ? (
-                              room.participants.map((p, idx) => (
-                                <div
-                                  key={idx}
-                                  className="w-6 h-6 rounded-full bg-indigo-900/40 border border-white/10 overflow-hidden flex items-center justify-center text-[9px]"
-                                  title={`${p.name} (${p.role})`}
-                                >
-                                  {p.avatar && typeof p.avatar === "string" && p.avatar.includes("http") ? (
-                                    <img src={p.avatar} alt={p.name || "speaker"} className="w-full h-full object-cover" />
-                                  ) : (
-                                    <UserAvatar avatar={p.avatar || "user"} color="#6366F1" size="sm" className="!rounded-full" />
-                                  )}
-                                </div>
-                              ))
+                              room.participants.map((p, idx) => {
+                                const linkMatch = isMainAdmin
+                                  ? guestLinkByGuestId.get((p.id || "").toLowerCase()) ||
+                                    guestLinkByGuestId.get((p.identity || "").toLowerCase())
+                                  : undefined;
+                                const isFlaggedGuest =
+                                  linkMatch &&
+                                  (linkMatch.topConfidence === "high" ||
+                                    linkMatch.topConfidence === "medium");
+                                const topLinkedUser = linkMatch?.linkedUsers?.[0];
+                                const avatarTitle = isFlaggedGuest && topLinkedUser
+                                  ? `${p.name} (Guest • ${linkMatch.topScore}% match to @${topLinkedUser.username})`
+                                  : `${p.name} (${p.role})`;
+
+                                return (
+                                  <button
+                                    key={idx}
+                                    type="button"
+                                    onClick={() => {
+                                      if (isFlaggedGuest) {
+                                        setLinksFilter("all");
+                                        setLinksSearch(p.name || p.identity);
+                                        setActiveTab("links");
+                                      }
+                                    }}
+                                    className={`relative w-6 h-6 rounded-full bg-indigo-900/40 overflow-hidden flex items-center justify-center text-[9px] ${
+                                      isFlaggedGuest
+                                        ? linkMatch.topConfidence === "high"
+                                          ? "ring-2 ring-rose-500 cursor-pointer"
+                                          : "ring-2 ring-amber-400 cursor-pointer"
+                                        : "border border-white/10"
+                                    }`}
+                                    title={avatarTitle}
+                                  >
+                                    {p.avatar && typeof p.avatar === "string" && p.avatar.includes("http") ? (
+                                      <img src={p.avatar} alt={p.name || "speaker"} className="w-full h-full object-cover" />
+                                    ) : (
+                                      <UserAvatar avatar={p.avatar || "user"} color="#6366F1" size="sm" className="!rounded-full" />
+                                    )}
+                                  </button>
+                                );
+                              })
                             ) : (
                               <span className="text-[10px] text-slate-500 italic">No speakers connected</span>
                             )}
@@ -2565,8 +3238,27 @@ export default function AdminPortalPage() {
                             </div>
 
                             {/* Timestamp */}
-                            <div className="text-[10px] text-slate-500 mt-2">
-                              Reported on: {new Date(r.timestamp).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}
+                            <div className="text-[10px] text-slate-500 mt-2 flex items-center justify-between gap-2 flex-wrap">
+                              <span>
+                                Reported on:{" "}
+                                {new Date(r.timestamp).toLocaleString([], {
+                                  month: "short",
+                                  day: "numeric",
+                                  hour: "2-digit",
+                                  minute: "2-digit",
+                                })}
+                              </span>
+                              {!isPending && r.updatedAt && (
+                                <span className="text-slate-400">
+                                  {r.status === "dismissed" ? "Dismissed" : "Resolved"}:{" "}
+                                  {new Date(r.updatedAt).toLocaleString([], {
+                                    month: "short",
+                                    day: "numeric",
+                                    hour: "2-digit",
+                                    minute: "2-digit",
+                                  })}
+                                </span>
+                              )}
                             </div>
                           </div>
 
@@ -2623,12 +3315,12 @@ export default function AdminPortalPage() {
                                   );
                                   const resolvedId = matchedUser?.id || r.targetIdentity;
 
-                                  handleUpdateReportStatus(r.id, "resolved");
                                   setPendingAction({
                                     type: "toggle_ban",
                                     targetId: resolvedId,
                                     targetName: r.targetName || r.targetUsername || r.targetIdentity,
                                     newBanState: true,
+                                    linkedReportId: r.id,
                                   });
                                   setBanReasonInput(`[${category}] ${displayReason}`);
                                 }}
@@ -2647,6 +3339,36 @@ export default function AdminPortalPage() {
               </div>
             )}
           </div>
+        )}
+
+        {/* TAB: GUESTS & IDENTITY LINKS (SUPER ADMIN ONLY) */}
+        {activeTab === "links" && isMainAdmin && (
+          <GuestsLinksTab
+            guests={guestLinks}
+            registeredAlts={registeredAlts}
+            stats={linkStats}
+            migrationRequired={linksMigrationRequired}
+            windowParam={linksWindow}
+            onChangeWindow={(w) => {
+              setLinksWindow(w);
+              fetchIdentityLinks(w);
+            }}
+            isLoading={isLoadingLinks}
+            onRefresh={() => fetchIdentityLinks()}
+            searchQuery={linksSearch}
+            onSearchChange={setLinksSearch}
+            filter={linksFilter}
+            onFilterChange={setLinksFilter}
+            onRequestSuspendUser={(userId, username, reason) => {
+              setBanReasonInput(reason);
+              setPendingAction({
+                type: "toggle_ban",
+                targetId: userId,
+                targetName: username,
+                newBanState: true,
+              });
+            }}
+          />
         )}
 
         {/* TAB 3: SYSTEM RULES & SECURITY POLICY */}

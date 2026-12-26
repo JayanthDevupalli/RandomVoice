@@ -79,6 +79,16 @@ export function ActiveJunctionProvider({ children }: { children: React.ReactNode
   const activeJunctionIdRef = useRef<string | null>(activeJunctionId);
   activeJunctionIdRef.current = activeJunctionId;
 
+  // Broadcast active junction status to GlobalPresenceProvider (covers minimized voice rooms)
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    window.dispatchEvent(
+      new CustomEvent("yapclub_activity_signal", {
+        detail: { activeJunctionId },
+      })
+    );
+  }, [activeJunctionId]);
+
   const dismissSupersededNotice = useCallback(() => {
     setSupersededNotice(null);
   }, []);

@@ -336,6 +336,9 @@ export async function GET(request: NextRequest) {
         null;
       const currentJunctionId =
         p.current_junction_id || p.social_links?.current_junction_id || latestDev?.current_junction_id || null;
+      const lastActivity =
+        p.social_links?.last_activity || (currentJunctionId ? "in_room" : null);
+      const lastActivityAt = p.social_links?.last_activity_at || lastSeenAt;
 
       const hasSourceFingerprintBan = bannedFingerprints.some(
         (b: any) =>
@@ -368,6 +371,8 @@ export async function GET(request: NextRequest) {
         banned_reason: p.banned_reason || p.social_links?.banned_reason,
         last_seen_at: lastSeenAt,
         current_junction_id: currentJunctionId,
+        last_activity: lastActivity,
+        last_activity_at: lastActivityAt,
         device_count: userDevs.length,
         linked_banned_alt: linkedBannedAlt,
       };

@@ -117,6 +117,14 @@ export async function GET(request: NextRequest) {
     request.headers.get("x-device-id")?.trim() ||
     searchParams.get("deviceId")?.trim() ||
     null;
+  const deviceToken =
+    request.headers.get("x-device-token")?.trim() ||
+    searchParams.get("deviceToken")?.trim() ||
+    null;
+  const hwHash =
+    request.headers.get("x-hw-hash")?.trim() ||
+    searchParams.get("hwHash")?.trim() ||
+    null;
 
   if (authedProfile?.userRole !== "super_admin") {
     const evasionCheck = await checkBanEvasion({
@@ -135,6 +143,8 @@ export async function GET(request: NextRequest) {
   // Record/update device session with current room
   recordDeviceSession({
     deviceHash,
+    deviceToken,
+    hwHash,
     ip,
     userId: authedProfile?.id || null,
     guestId: !authedProfile ? (searchParams.get("userId") || requestedUsername) : null,
